@@ -10,6 +10,8 @@
     pendingDeleteId: null,
     pendingConfirmId: null,
     theme: localStorage.getItem('goagent_theme') || 'dark',
+    autoScroll: true,
+    lastUserPrompt: '',
   };
 
   function applyTheme(theme) {
@@ -18,23 +20,70 @@
     localStorage.setItem('goagent_theme', theme);
   }
 
+  function toast(msg, kind = 'info') {
+    const container = $('toastContainer');
+    const el = document.createElement('div');
+    el.className = `toast ${kind}`;
+    el.textContent = msg;
+    container.appendChild(el);
+    setTimeout(() => {
+      el.style.opacity = '0';
+      el.style.transition = 'opacity 0.2s ease';
+      setTimeout(() => el.remove(), 220);
+    }, 2600);
+  }
+
   function escapeHtml(text) {
     const div = document.createElement('div');
     div.textContent = text == null ? '' : String(text);
     return div.innerHTML;
   }
 
-  function renderMarkdown(raw) {
+  // 轻量零依赖语法高亮：先 HTML 转义，再单次词法着色，绝不破坏字符或产生 XSS。
+  function highlightCode(rawCode, lang) {
+    const escaped = escapeHtml(rawCode);
+    const l = (lang || '').toLowerCase();
+    if (l === 'text' || l === 'txt' || l === 'plain') {
+      return escaped;
+    }
+    const tokenRe = /(&quot;(?:\\.|[^&]|&(?!quot;))*?&quot;|&#39;(?:\\.|[^&]|&(?!#39;))*?&#39;|`[^`]*`|\/\/[^\n]*|#[^\n]*|\/\*[\s\S]*?\*\/|\b(?:func|return|if|else|for|range|switch|case|default|break|continue|struct|interface|type|package|import|var|const|defer|go|select|chan|map|make|new|len|cap|append|nil|true|false|err|error|string|int|int64|float64|bool|byte|any|context|async|await|function|let|export|from|class|extends|try|catch|finally|throw|def|elif|pass|with|as|lambda|yield|None|True|False|SELECT|FROM|WHERE|INSERT|UPDATE|DELETE|JOIN|AND|OR)\b|\b\d+(?:\.\d+)?\b|\b[A-Z][A-Za-z0-9_]*\b)/g;
+
+    return escaped.replace(tokenRe, (m) => {
+      if (m.startsWith('//') || m.startsWith('#') || m.startsWith('/*')) {
+        return `<span class="tok-com">${m}</span>`;
+      }
+      if (m.startsWith('&quot;') || m.startsWith('&#39;') || m.startsWith('`')) {
+        return `<span class="tok-str">${m}</span>`;
+      }
+      if (/^\d/.test(m)) {
+        return `<span class="tok-num">${m}</span>`;
+      }
+      if (/^[A-Z]/.test(m)) {
+        return `<span class="tok-type">${m}</span>`;
+      }
+      return `<span class="tok-kw">${m}</span>`;
+    });
+  }
+
+  // 流式友好的 Markdown 渲染：未闭合代码块自动临时补齐，消除流式闪烁跳动。
+  function renderMarkdown(raw, isStreaming = false) {
     if (!raw) return '';
-    const codeBlocks = [];
     let text = String(raw).replace(/\r\n/g, '\n');
 
-    text = text.replace(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g, (_, lang, code) => {
+    if (isStreaming) {
+      const fenceMatches = text.match(/```/g);
+      if (fenceMatches && fenceMatches.length % 2 === 1) {
+        text += '\n```';
+      }
+    }
+
+    const codeBlocks = [];
+    text = text.replace(/```([a-zA-Z0-9_+-]*)\n([\s\S]*?)```/g, (_, lang, code) => {
       const idx = codeBlocks.length;
       const safeLang = escapeHtml(lang || 'text');
-      const safeCode = escapeHtml(code.replace(/\n$/, ''));
+      const highlighted = highlightCode(code.replace(/\n$/, ''), lang);
       codeBlocks.push(
-        `<pre><div class="code-head"><span>${safeLang}</span><button class="code-copy" type="button" data-copy-idx="${idx}">复制</button></div><code>${safeCode}</code></pre>`
+        `<pre><div class="code-head"><span>${safeLang}</span><button class="code-copy" type="button">复制</button></div><code>${highlighted}</code></pre>`
       );
       return `\u0000CODEBLOCK_${idx}\u0000`;
     });
@@ -93,8 +142,7 @@
       const hMatch = line.match(/^(#{1,3})\s+(.+)$/);
       if (hMatch) {
         closeLists();
-        const lvl = hMatch[1].length;
-        out.push(`<h${lvl}>${inlineFormat(hMatch[2])}</h${lvl}>`);
+        out.push(`<h${hMatch[1].length}>${inlineFormat(hMatch[2])}</h${hMatch[1].length}>`);
         continue;
       }
 
@@ -121,60 +169,118 @@
       }
 
       closeLists();
-      if (line.trim() === '') {
-        continue;
-      }
+      if (line.trim() === '') continue;
       out.push(`<p>${inlineFormat(line)}</p>`);
     }
 
     closeLists();
     closeTable();
 
-    let html = out.join('');
-    html = html.replace(/\u0000CODEBLOCK_(\d+)\u0000/g, (_, idx) => codeBlocks[Number(idx)]);
-    return html;
+    return out.join('').replace(/\u0000CODEBLOCK_(\d+)\u0000/g, (_, idx) => codeBlocks[Number(idx)]);
   }
 
-  function openModal(id) { $(id).hidden = false; }
-  function closeModal(id) { $(id).hidden = true; }
-
-  document.querySelectorAll('[data-close]').forEach((btn) => {
-    btn.addEventListener('click', () => closeModal(btn.getAttribute('data-close')));
+  // 智能滚动控制：仅当用户贴近底部时自动跟随，不打断向上翻阅。
+  const chatScroll = $('chatScroll');
+  function isNearBottom() {
+    return chatScroll.scrollHeight - chatScroll.scrollTop - chatScroll.clientHeight < 90;
+  }
+  function maybeScrollToBottom(force = false) {
+    if (force || state.autoScroll) {
+      chatScroll.scrollTop = chatScroll.scrollHeight;
+    }
+  }
+  chatScroll.addEventListener('scroll', () => {
+    const near = isNearBottom();
+    state.autoScroll = near;
+    $('btnScrollBottom').hidden = near;
+  });
+  $('btnScrollBottom').addEventListener('click', () => {
+    state.autoScroll = true;
+    chatScroll.scrollTo({ top: chatScroll.scrollHeight, behavior: 'smooth' });
   });
 
-  document.querySelectorAll('.modal-overlay').forEach((overlay) => {
-    overlay.addEventListener('click', (e) => {
-      if (e.target === overlay && overlay.id !== 'confirmToolModal') {
-        overlay.hidden = true;
+  // 60fps 自适应平滑吐字引擎
+  function createSmoothStreamer(onRender, onDone) {
+    let pending = '';
+    let displayed = '';
+    let rafId = null;
+    let streamEnded = false;
+    let finished = false;
+
+    const tick = () => {
+      rafId = null;
+      if (pending.length > 0) {
+        // 自适应步长：积压越多步长越大，积压少时每帧 1-2 字如流水般顺滑
+        const step = streamEnded
+          ? Math.max(4, Math.ceil(pending.length / 4))
+          : Math.max(1, Math.min(24, Math.ceil(pending.length / 7)));
+        displayed += pending.slice(0, step);
+        pending = pending.slice(step);
+        onRender(displayed, true);
       }
-    });
-  });
 
-  function scrollToBottom() {
-    const el = $('chatScroll');
-    el.scrollTop = el.scrollHeight;
+      if (pending.length > 0) {
+        rafId = requestAnimationFrame(tick);
+      } else if (streamEnded && !finished) {
+        finished = true;
+        onRender(displayed, false);
+        if (onDone) onDone(displayed);
+      }
+    };
+
+    return {
+      push(chunk) {
+        if (!chunk) return;
+        pending += chunk;
+        if (!rafId) {
+          rafId = requestAnimationFrame(tick);
+        }
+      },
+      end() {
+        streamEnded = true;
+        if (!rafId) {
+          if (pending.length > 0) {
+            rafId = requestAnimationFrame(tick);
+          } else if (!finished) {
+            finished = true;
+            onRender(displayed, false);
+            if (onDone) onDone(displayed);
+          }
+        }
+      },
+      abort() {
+        if (rafId) cancelAnimationFrame(rafId);
+        rafId = null;
+        if (!finished) {
+          finished = true;
+          displayed += pending;
+          pending = '';
+          onRender(displayed, false);
+          if (onDone) onDone(displayed);
+        }
+      },
+    };
   }
 
   function hideWelcome() {
     const w = $('welcomeScreen');
     if (w) w.style.display = 'none';
   }
-
   function showWelcome() {
     const w = $('welcomeScreen');
     if (w) w.style.display = '';
   }
-
   function clearChatMessages() {
     const container = $('chatContainer');
-    Array.from(container.children).forEach((child) => {
-      if (child.id !== 'welcomeScreen') child.remove();
+    Array.from(container.children).forEach((c) => {
+      if (c.id !== 'welcomeScreen') c.remove();
     });
     showWelcome();
   }
 
   function appendUserMessage(text, attachments = []) {
     hideWelcome();
+    state.autoScroll = true;
     const row = document.createElement('div');
     row.className = 'msg-row user';
 
@@ -198,10 +304,10 @@
     bubble.appendChild(txt);
     row.appendChild(bubble);
     $('chatContainer').appendChild(row);
-    scrollToBottom();
+    maybeScrollToBottom(true);
   }
 
-  function createAssistantTurn() {
+  function createAssistantTurn(promptForRetry = '') {
     hideWelcome();
     const row = document.createElement('div');
     row.className = 'msg-row assistant';
@@ -214,94 +320,143 @@
     bubble.className = 'msg-bubble md streaming-cursor';
     row.appendChild(bubble);
 
+    const actions = document.createElement('div');
+    actions.className = 'msg-actions';
+    actions.hidden = true;
+    actions.innerHTML = `
+      <button class="msg-act-btn act-copy" type="button">复制</button>
+      ${promptForRetry ? '<button class="msg-act-btn act-retry" type="button">重新生成</button>' : ''}
+    `;
+    row.appendChild(actions);
+
     $('chatContainer').appendChild(row);
-    scrollToBottom();
+    maybeScrollToBottom();
 
     const toolMap = new Map();
-    let textBuffer = '';
+    let rawText = '';
+    let hasError = false;
+
+    const streamer = createSmoothStreamer(
+      (displayed, isStreaming) => {
+        if (hasError) return;
+        rawText = displayed;
+        if (displayed) {
+          bubble.innerHTML = renderMarkdown(displayed, isStreaming);
+        }
+        maybeScrollToBottom();
+      },
+      () => {
+        bubble.classList.remove('streaming-cursor');
+        if (!rawText && toolWrap.children.length === 0 && !hasError) {
+          row.remove();
+          return;
+        }
+        if (rawText && !hasError) {
+          actions.hidden = false;
+        }
+      }
+    );
+
+    actions.querySelector('.act-copy').addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(rawText);
+        toast('已复制回复内容', 'success');
+      } catch {
+        toast('复制失败', 'error');
+      }
+    });
+    const retryBtn = actions.querySelector('.act-retry');
+    if (retryBtn) {
+      retryBtn.addEventListener('click', () => {
+        if (!state.busy && promptForRetry) sendMessage(promptForRetry);
+      });
+    }
 
     return {
-      appendText(chunk) {
-        textBuffer += chunk;
-        bubble.innerHTML = renderMarkdown(textBuffer);
-        scrollToBottom();
+      pushChunk(chunk) {
+        streamer.push(chunk);
       },
-      setText(full) {
-        textBuffer = full || '';
-        bubble.innerHTML = renderMarkdown(textBuffer);
-        scrollToBottom();
+      setStaticText(full) {
+        rawText = full || '';
+        bubble.classList.remove('streaming-cursor');
+        bubble.innerHTML = renderMarkdown(rawText, false);
+        if (rawText) actions.hidden = false;
+        maybeScrollToBottom();
       },
       setError(msg) {
+        hasError = true;
+        streamer.abort();
         row.className = 'msg-row error';
         bubble.classList.remove('md', 'streaming-cursor');
         bubble.textContent = msg;
-        scrollToBottom();
+        actions.hidden = true;
+        maybeScrollToBottom(true);
       },
       finish() {
-        bubble.classList.remove('streaming-cursor');
-        if (!textBuffer && toolWrap.children.length === 0) {
-          row.remove();
-        }
+        streamer.end();
+      },
+      abort() {
+        streamer.abort();
       },
       upsertTool(evt) {
         const key = evt.id || evt.name;
-        let card = toolMap.get(key);
-        if (!card) {
-          card = document.createElement('div');
+        let entry = toolMap.get(key);
+        if (!entry) {
+          const card = document.createElement('div');
           card.className = 'tool-card';
           card.innerHTML = `
             <div class="tool-card-head">
-              <span class="tool-state-dot start"></span>
+              <div class="tool-indicator"><span class="spinner"></span></div>
               <span class="tool-name"></span>
-              <span class="tool-phase"></span>
+              <div class="tool-meta">
+                <span class="tool-phase"></span>
+                <svg class="tool-chevron" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="9 18 15 12 9 6"/></svg>
+              </div>
             </div>
             <div class="tool-card-body"></div>
           `;
-          card.querySelector('.tool-card-head').addEventListener('click', () => {
-            card.classList.toggle('open');
-          });
+          card.querySelector('.tool-card-head').addEventListener('click', () => card.classList.toggle('open'));
           toolWrap.appendChild(card);
-          toolMap.set(key, card);
+          entry = { card, startedAt: performance.now() };
+          toolMap.set(key, entry);
         }
 
-        const dot = card.querySelector('.tool-state-dot');
-        dot.className = 'tool-state-dot ' + (evt.phase || 'start');
+        const { card, startedAt } = entry;
+        const ind = card.querySelector('.tool-indicator');
+        const phase = evt.phase || 'start';
+        if (phase === 'start' || phase === 'confirm') {
+          ind.innerHTML = '<span class="spinner"></span>';
+        } else {
+          ind.innerHTML = `<span class="tool-dot ${phase === 'done' ? '' : phase}"></span>`;
+        }
+
         card.querySelector('.tool-name').textContent = evt.name || 'tool';
-        const phaseLabels = {
+        const labels = {
           start: '执行中…',
           confirm: '等待审批',
           denied: '已拒绝',
-          done: '完成',
+          done: `${Math.max(1, Math.round(performance.now() - startedAt))} ms`,
           error: '失败',
         };
-        card.querySelector('.tool-phase').textContent = phaseLabels[evt.phase] || evt.phase || '';
+        card.querySelector('.tool-phase').textContent = labels[phase] || phase;
 
-        const bodyParts = [];
-        if (evt.arguments) {
-          bodyParts.push('参数:\n' + formatMaybeJSON(evt.arguments));
-        }
-        if (evt.detail) {
-          bodyParts.push('结果:\n' + evt.detail);
-        }
-        card.querySelector('.tool-card-body').textContent = bodyParts.join('\n\n');
-        scrollToBottom();
+        const parts = [];
+        if (evt.arguments) parts.push('参数:\n' + formatMaybeJSON(evt.arguments));
+        if (evt.detail) parts.push('输出:\n' + evt.detail);
+        card.querySelector('.tool-card-body').textContent = parts.join('\n\n');
+        maybeScrollToBottom();
       },
     };
   }
 
   function formatMaybeJSON(s) {
-    try {
-      return JSON.stringify(JSON.parse(s), null, 2);
-    } catch {
-      return s;
-    }
+    try { return JSON.stringify(JSON.parse(s), null, 2); } catch { return s; }
   }
 
   $('chatContainer').addEventListener('click', async (e) => {
     const btn = e.target.closest('.code-copy');
     if (!btn) return;
-    const pre = btn.closest('pre');
-    const code = pre ? pre.querySelector('code') : null;
+    const code = btn.closest('pre')?.querySelector('code');
     if (!code) return;
     try {
       await navigator.clipboard.writeText(code.textContent || '');
@@ -309,30 +464,72 @@
       btn.textContent = '已复制';
       setTimeout(() => { btn.textContent = old; }, 1400);
     } catch {
-      btn.textContent = '失败';
+      toast('复制代码失败', 'error');
     }
+  });
+
+  // Drawer & Modals
+  function openDrawer(tabName = 'tools') {
+    $('drawerBackdrop').hidden = false;
+    $('inspectorDrawer').classList.add('open');
+    $('inspectorDrawer').setAttribute('aria-hidden', 'false');
+    switchDrawerTab(tabName);
+  }
+  function closeDrawer() {
+    $('drawerBackdrop').hidden = true;
+    $('inspectorDrawer').classList.remove('open');
+    $('inspectorDrawer').setAttribute('aria-hidden', 'true');
+  }
+  function switchDrawerTab(tabName) {
+    document.querySelectorAll('.drawer-tab').forEach((t) => {
+      t.classList.toggle('active', t.getAttribute('data-tab') === tabName);
+    });
+    document.querySelectorAll('.drawer-pane').forEach((p) => {
+      p.classList.toggle('active', p.id === `pane-${tabName}`);
+    });
+    if (tabName === 'tools') loadTools();
+    if (tabName === 'metrics') refreshMetrics();
+    if (tabName === 'rag') loadRagDir();
+    if (tabName === 'prompt') loadPrompt();
+  }
+
+  document.querySelectorAll('[data-drawer-tab]').forEach((btn) => {
+    btn.addEventListener('click', () => openDrawer(btn.getAttribute('data-drawer-tab')));
+  });
+  document.querySelectorAll('.drawer-tab').forEach((btn) => {
+    btn.addEventListener('click', () => switchDrawerTab(btn.getAttribute('data-tab')));
+  });
+  $('btnOpenInspector').addEventListener('click', () => openDrawer('metrics'));
+  $('btnCloseDrawer').addEventListener('click', closeDrawer);
+  $('drawerBackdrop').addEventListener('click', closeDrawer);
+
+  function openModal(id) { $(id).hidden = false; }
+  function closeModal(id) { $(id).hidden = true; }
+  document.querySelectorAll('[data-close]').forEach((btn) => {
+    btn.addEventListener('click', () => closeModal(btn.getAttribute('data-close')));
+  });
+  document.querySelectorAll('.modal-overlay').forEach((overlay) => {
+    overlay.addEventListener('click', (e) => {
+      if (e.target === overlay && overlay.id !== 'confirmToolModal') overlay.hidden = true;
+    });
   });
 
   async function apiJSON(url, opts = {}) {
     const res = await fetch(url, opts);
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      throw new Error(data.error || `HTTP ${res.status}`);
-    }
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
     return data;
   }
 
   async function loadMeta() {
     try {
       const meta = await apiJSON('/api/meta');
-      $('modeBadge').textContent = meta.mode === 'desktop' ? 'Desktop' : 'Web UI';
+      $('modeBadge').textContent = meta.mode === 'desktop' ? 'Desktop' : 'Web';
       $('modelName').textContent = meta.model || '未配置模型';
       $('workdirHint').textContent = meta.workdir ? `工作区: ${meta.workdir}` : '';
       updateRagBadge(meta.rag);
       updateMetricsBadge(meta.metrics);
-    } catch (e) {
-      console.warn('loadMeta failed', e);
-    }
+    } catch {}
   }
 
   function updateRagBadge(rag) {
@@ -341,10 +538,10 @@
     const txt = $('ragText');
     if (rag.enable) {
       dot.classList.remove('off');
-      txt.textContent = `RAG: ${rag.chunks} 片段`;
+      txt.textContent = `RAG · ${rag.chunks} 片段`;
     } else {
       dot.classList.add('off');
-      txt.textContent = 'RAG: 未加载';
+      txt.textContent = 'RAG 关闭';
     }
   }
 
@@ -358,28 +555,91 @@
       const data = await apiJSON('/api/tools');
       const tools = data.tools || [];
       $('toolCount').textContent = String(tools.length);
-      const body = $('toolsModalBody');
-      if (tools.length === 0) {
-        body.innerHTML = '<p class="modal-desc">暂无已注册工具</p>';
-        return;
-      }
-      body.innerHTML = tools
-        .map((t) => `<div class="tool-list-item"><div class="tool-list-name">${escapeHtml(t.name)}</div><div class="tool-list-desc">${escapeHtml(t.description)}</div></div>`)
-        .join('');
-    } catch (e) {
-      console.warn('loadTools failed', e);
-    }
+      $('pane-tools').innerHTML = tools.length
+        ? tools.map((t) => `<div class="tool-list-item"><div class="tool-list-name">${escapeHtml(t.name)}</div><div class="tool-list-desc">${escapeHtml(t.description)}</div></div>`).join('')
+        : '<p class="modal-desc">暂无已注册工具</p>';
+    } catch {}
   }
 
+  async function refreshMetrics() {
+    try {
+      const m = await apiJSON('/api/metrics');
+      updateMetricsBadge(m);
+      const rows = Object.entries(m.tools || {}).map(([name, st]) => {
+        const rate = st.calls > 0 ? Math.round((st.success / st.calls) * 100) : 100;
+        return `<div class="tool-list-item"><div class="tool-list-name">${escapeHtml(name)}</div><div class="tool-list-desc">调用 ${st.calls} · 成功率 ${rate}% · 平均 ${Math.round(st.avg_duration_ms)} ms</div></div>`;
+      }).join('') || '<p class="form-hint">暂无工具调用记录</p>';
+
+      $('metricsContent').innerHTML = `
+        <div class="metrics-grid">
+          <div class="metric-box"><div class="metric-label">总请求</div><div class="metric-val">${m.total_requests}</div></div>
+          <div class="metric-box"><div class="metric-label">失败数</div><div class="metric-val">${m.failed_requests}</div></div>
+          <div class="metric-box"><div class="metric-label">平均延迟</div><div class="metric-val">${Math.round(m.avg_latency_ms || 0)} ms</div></div>
+          <div class="metric-box"><div class="metric-label">Total Tokens</div><div class="metric-val">${m.total_tokens}</div></div>
+        </div>
+        <div class="sidebar-label" style="padding:6px 0;">工具统计</div>
+        ${rows}
+      `;
+    } catch (e) {
+      toast('获取指标失败: ' + e.message, 'error');
+    }
+  }
+  $('btnRefreshMetrics').addEventListener('click', refreshMetrics);
+
+  async function loadRagDir() {
+    try {
+      const st = await apiJSON('/api/rag/status');
+      $('ragDirInput').value = st.dir || '';
+    } catch {}
+  }
+  $('confirmRagSave').addEventListener('click', async () => {
+    const btn = $('confirmRagSave');
+    btn.disabled = true;
+    btn.textContent = '索引中…';
+    try {
+      const st = await apiJSON('/api/rag/dir', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ dir: $('ragDirInput').value.trim() }),
+      });
+      updateRagBadge(st);
+      await loadTools();
+      toast(`知识库索引完成（${st.chunks || 0} 片段）`, 'success');
+    } catch (e) {
+      toast('知识库加载失败: ' + e.message, 'error');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '保存并重建索引';
+    }
+  });
+
+  async function loadPrompt() {
+    try {
+      const data = await apiJSON('/api/prompt');
+      $('promptTextarea').value = data.prompt || '';
+    } catch {}
+  }
+  $('confirmPromptSave').addEventListener('click', async () => {
+    try {
+      await apiJSON('/api/prompt', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ prompt: $('promptTextarea').value }),
+      });
+      toast('系统提示词已更新', 'success');
+    } catch (e) {
+      toast('保存失败: ' + e.message, 'error');
+    }
+  });
+
+  // Sessions
   async function loadSessions() {
     try {
       const data = await apiJSON('/api/sessions');
       state.sessions = data.sessions || [];
       state.currentSessionId = data.current || null;
       renderSessions();
-    } catch (e) {
-      console.warn('loadSessions failed', e);
-    }
+    } catch {}
   }
 
   function renderSessions() {
@@ -396,11 +656,12 @@
           <div class="session-title">${escapeHtml(s.title)}</div>
           <div class="session-sub">${escapeHtml(s.updated_at || '')}</div>
         </div>
-        <button class="session-del" type="button" title="删除会话">✕</button>
+        <button class="session-del" type="button" title="删除会话">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg>
+        </button>
       `;
       item.addEventListener('click', (e) => {
-        if (e.target.closest('.session-del')) return;
-        switchSession(s.id);
+        if (!e.target.closest('.session-del')) switchSession(s.id);
       });
       item.querySelector('.session-del').addEventListener('click', (e) => {
         e.stopPropagation();
@@ -423,13 +684,10 @@
           appendUserMessage(m.content || '', m.attachments || []);
         } else if (m.role === 'assistant' && m.content) {
           const turn = createAssistantTurn();
-          turn.setText(m.content);
-          turn.finish();
+          turn.setStaticText(m.content);
         }
       });
-    } catch (e) {
-      console.warn('loadSessionMessages failed', e);
-    }
+    } catch {}
   }
 
   async function switchSession(id) {
@@ -444,17 +702,17 @@
       renderSessions();
       await loadSessionMessages(id);
     } catch (e) {
-      alert('切换会话失败：' + e.message);
+      toast('切换会话失败: ' + e.message, 'error');
     }
   }
 
-  $('btnNewSession').addEventListener('click', () => {
+  function triggerNewSessionModal() {
     if (state.busy) return;
     $('newSessionTitleInput').value = '';
     openModal('newSessionModal');
     setTimeout(() => $('newSessionTitleInput').focus(), 30);
-  });
-
+  }
+  $('btnNewSession').addEventListener('click', triggerNewSessionModal);
   $('confirmNewSession').addEventListener('click', async () => {
     const title = $('newSessionTitleInput').value.trim() || '新会话';
     try {
@@ -468,8 +726,11 @@
       clearChatMessages();
       await loadSessions();
     } catch (e) {
-      alert('新建会话失败：' + e.message);
+      toast('新建会话失败: ' + e.message, 'error');
     }
+  });
+  $('newSessionTitleInput').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') $('confirmNewSession').click();
   });
 
   $('confirmDeleteSession').addEventListener('click', async () => {
@@ -483,114 +744,20 @@
       });
       closeModal('deleteModal');
       state.pendingDeleteId = null;
-      if (id === state.currentSessionId) {
-        clearChatMessages();
-      }
+      if (id === state.currentSessionId) clearChatMessages();
       await loadSessions();
+      toast('会话已删除', 'success');
     } catch (e) {
-      alert('删除会话失败：' + e.message);
+      toast('删除失败: ' + e.message, 'error');
     }
   });
 
-  $('btnOpenRag').addEventListener('click', async () => {
-    try {
-      const st = await apiJSON('/api/rag/status');
-      $('ragDirInput').value = st.dir || '';
-    } catch {}
-    openModal('ragModal');
-  });
+  // Sidebar & Theme
+  $('btnCollapseSidebar').addEventListener('click', () => $('sidebar').classList.add('collapsed'));
+  $('btnExpandSidebar').addEventListener('click', () => $('sidebar').classList.remove('collapsed'));
+  $('btnTheme').addEventListener('click', () => applyTheme(state.theme === 'dark' ? 'light' : 'dark'));
 
-  $('confirmRagSave').addEventListener('click', async () => {
-    const dir = $('ragDirInput').value.trim();
-    const btn = $('confirmRagSave');
-    btn.disabled = true;
-    btn.textContent = '索引中…';
-    try {
-      const st = await apiJSON('/api/rag/dir', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ dir }),
-      });
-      updateRagBadge(st);
-      await loadTools();
-      closeModal('ragModal');
-    } catch (e) {
-      alert('知识库加载失败：' + e.message);
-    } finally {
-      btn.disabled = false;
-      btn.textContent = '重新索引';
-    }
-  });
-
-  $('btnOpenPrompt').addEventListener('click', async () => {
-    try {
-      const data = await apiJSON('/api/prompt');
-      $('promptTextarea').value = data.prompt || '';
-    } catch {}
-    openModal('promptModal');
-  });
-
-  $('confirmPromptSave').addEventListener('click', async () => {
-    try {
-      await apiJSON('/api/prompt', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ prompt: $('promptTextarea').value }),
-      });
-      closeModal('promptModal');
-    } catch (e) {
-      alert('保存提示词失败：' + e.message);
-    }
-  });
-
-  $('btnOpenTools').addEventListener('click', async () => {
-    await loadTools();
-    openModal('toolsModal');
-  });
-
-  async function refreshMetricsModal() {
-    try {
-      const m = await apiJSON('/api/metrics');
-      updateMetricsBadge(m);
-      const toolRows = Object.entries(m.tools || {})
-        .map(([name, st]) => {
-          const rate = st.calls > 0 ? Math.round((st.success / st.calls) * 100) : 100;
-          return `<div class="tool-list-item"><div class="tool-list-name">${escapeHtml(name)}</div><div class="tool-list-desc">调用 ${st.calls} 次 · 成功 ${st.success} · 失败 ${st.failures} · 成功率 ${rate}% · 平均耗时 ${Math.round(st.avg_duration_ms)} ms</div></div>`;
-        })
-        .join('') || '<p class="modal-hint">暂无工具调用记录</p>';
-
-      $('metricsModalBody').innerHTML = `
-        <div class="metrics-grid">
-          <div class="metric-box"><div class="metric-label">总请求数</div><div class="metric-val">${m.total_requests}</div></div>
-          <div class="metric-box"><div class="metric-label">失败请求</div><div class="metric-val">${m.failed_requests}</div></div>
-          <div class="metric-box"><div class="metric-label">平均延迟</div><div class="metric-val">${Math.round(m.avg_latency_ms || 0)} ms</div></div>
-          <div class="metric-box"><div class="metric-label">Prompt Tokens</div><div class="metric-val">${m.prompt_tokens}</div></div>
-          <div class="metric-box"><div class="metric-label">Completion Tokens</div><div class="metric-val">${m.completion_tokens}</div></div>
-          <div class="metric-box"><div class="metric-label">Total Tokens</div><div class="metric-val">${m.total_tokens}</div></div>
-        </div>
-        <div class="sidebar-section-label" style="padding:10px 0 4px;">工具调用明细</div>
-        ${toolRows}
-      `;
-    } catch (e) {
-      $('metricsModalBody').innerHTML = `<p class="modal-desc">获取指标失败：${escapeHtml(e.message)}</p>`;
-    }
-  }
-
-  $('btnOpenMetrics').addEventListener('click', async () => {
-    await refreshMetricsModal();
-    openModal('metricsModal');
-  });
-  $('btnRefreshMetrics').addEventListener('click', refreshMetricsModal);
-
-  $('btnToggleSidebar').addEventListener('click', () => {
-    $('sidebar').classList.toggle('collapsed');
-  });
-
-  $('btnTheme').addEventListener('click', () => {
-    applyTheme(state.theme === 'dark' ? 'light' : 'dark');
-  });
-
-  // 附件处理
+  // Attachments & Paste Image
   function renderAttachments() {
     const strip = $('attachStrip');
     strip.innerHTML = '';
@@ -605,7 +772,6 @@
       const span = document.createElement('span');
       span.textContent = att.name;
       chip.appendChild(span);
-
       const rm = document.createElement('button');
       rm.type = 'button';
       rm.textContent = '×';
@@ -618,12 +784,10 @@
     });
   }
 
-  $('btnAttach').addEventListener('click', () => $('fileInput').click());
-  $('fileInput').addEventListener('change', async (e) => {
-    const files = Array.from(e.target.files || []);
-    if (!files.length) return;
+  async function uploadFiles(files) {
+    if (!files || !files.length) return;
     const form = new FormData();
-    files.forEach((f) => form.append('files', f));
+    Array.from(files).forEach((f) => form.append('files', f));
     try {
       const data = await apiJSON('/api/upload', { method: 'POST', body: form });
       (data.files || []).forEach((f) => {
@@ -631,13 +795,25 @@
       });
       renderAttachments();
     } catch (err) {
-      alert('上传失败：' + err.message);
-    } finally {
-      $('fileInput').value = '';
+      toast('上传失败: ' + err.message, 'error');
+    }
+  }
+
+  $('btnAttach').addEventListener('click', () => $('fileInput').click());
+  $('fileInput').addEventListener('change', async (e) => {
+    await uploadFiles(e.target.files);
+    $('fileInput').value = '';
+  });
+  $('inputBox').addEventListener('paste', async (e) => {
+    const items = Array.from(e.clipboardData?.items || []);
+    const imgs = items.filter((it) => it.type.startsWith('image/')).map((it) => it.getAsFile()).filter(Boolean);
+    if (imgs.length > 0) {
+      e.preventDefault();
+      await uploadFiles(imgs);
     }
   });
 
-  // 高风险工具审批回调
+  // High-risk Tool Confirm
   async function submitConfirm(approved) {
     const confirmId = state.pendingConfirmId;
     if (!confirmId) return;
@@ -650,24 +826,18 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ confirm_id: confirmId, approved, reason }),
       });
-    } catch (e) {
-      console.warn('confirm failed', e);
-    }
+    } catch {}
   }
-
   $('btnApproveTool').addEventListener('click', () => submitConfirm(true));
   $('btnDenyTool').addEventListener('click', () => submitConfirm(false));
 
   function setBusy(busy) {
     state.busy = busy;
     const btn = $('btnSend');
-    if (busy) {
-      btn.textContent = '停止';
-      btn.classList.add('stop');
-    } else {
-      btn.textContent = '发送';
-      btn.classList.remove('stop');
-    }
+    btn.classList.toggle('stop', busy);
+    $('sendIconArrow').hidden = busy;
+    $('sendIconStop').hidden = !busy;
+    btn.title = busy ? '停止生成' : '发送';
   }
 
   async function sendMessage(overrideText) {
@@ -678,6 +848,7 @@
     const text = (overrideText != null ? overrideText : $('inputBox').value).trim();
     if (!text) return;
 
+    state.lastUserPrompt = text;
     const atts = state.attachments.slice();
     state.attachments = [];
     renderAttachments();
@@ -687,7 +858,7 @@
     }
 
     appendUserMessage(text, atts);
-    const turn = createAssistantTurn();
+    const turn = createAssistantTurn(text);
 
     state.abortCtrl = new AbortController();
     setBusy(true);
@@ -715,7 +886,7 @@
         try { payload = JSON.parse(dataStr); } catch {}
         switch (eventName) {
           case 'chunk':
-            if (payload.text) turn.appendText(payload.text);
+            if (payload.text) turn.pushChunk(payload.text);
             break;
           case 'tool':
             turn.upsertTool(payload);
@@ -734,6 +905,7 @@
             turn.setError(payload.error || '执行出错');
             break;
           case 'done':
+            turn.finish();
             break;
         }
       };
@@ -748,23 +920,22 @@
           let eventName = 'message';
           const dataLines = [];
           for (const line of block.split('\n')) {
-            if (line.startsWith('event:')) {
-              eventName = line.slice(6).trim();
-            } else if (line.startsWith('data:')) {
-              dataLines.push(line.slice(5).trim());
-            }
+            if (line.startsWith('event:')) eventName = line.slice(6).trim();
+            else if (line.startsWith('data:')) dataLines.push(line.slice(5).trim());
           }
           if (dataLines.length > 0) {
             dispatchEvent(eventName, dataLines.join('\n'));
           }
         }
       }
+      turn.finish();
     } catch (e) {
-      if (e.name !== 'AbortError') {
+      if (e.name === 'AbortError') {
+        turn.abort();
+      } else {
         turn.setError('请求失败：' + e.message);
       }
     } finally {
-      turn.finish();
       setBusy(false);
       state.abortCtrl = null;
       loadSessions();
@@ -793,11 +964,21 @@
     });
   });
 
-  // 启动初始化
+  // Global shortcuts
+  document.addEventListener('keydown', (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+      e.preventDefault();
+      triggerNewSessionModal();
+    } else if (e.key === 'Escape') {
+      closeDrawer();
+      ['newSessionModal', 'deleteModal'].forEach((id) => {
+        if (!$(id).hidden) closeModal(id);
+      });
+    }
+  });
+
   applyTheme(state.theme);
   Promise.all([loadMeta(), loadTools(), loadSessions()]).then(() => {
-    if (state.currentSessionId) {
-      loadSessionMessages(state.currentSessionId);
-    }
+    if (state.currentSessionId) loadSessionMessages(state.currentSessionId);
   });
 })();
