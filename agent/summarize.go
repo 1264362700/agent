@@ -1,0 +1,191 @@
+package agent
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/charmbracelet/log"
+)
+
+// Summarizer 上下文摘要压缩器
+type Summarizer struct {
+	Agent *Agent
+}
+
+// Summarize 总结一组消息
+func (s *Summarizer) Summarize(ctx context.Context, messages []Message) (string, error) {
+	if len(messages) == 0 {
+		return "", nil
+	}
+
+	// 构建对话历史文本
+	var history strings.Builder
+	for _, msg := range messages {
+		if msg.Role == "system" {
+			continue // 跳过 system 消息
+		}
+		prefix := ""
+		switch msg.Role {
+		case "user":
+			prefix = "用户"
+		case "assistant":
+			prefix = "助手"
+		case "tool":
+			prefix = "工具结果"
+		default:
+			prefix = msg.Role
+		}
+		content := msg.Message
+		if content == "" && len(msg.ToolCalls) > 0 {
+			// 如果是工具调用，显示函数名
+			var names []string
+			for _, tc := range msg.ToolCalls {
+				names = append(names, tc.Function.Name)
+			}
+			content = fmt.Sprintf("调用了工具: %s", strings.Join(names, ", "))
+		}
+		history.WriteString(fmt.Sprintf("%s: %s\n", prefix, content))
+	}
+
+	if history.Len() == 0 {
+		return "", nil
+	}
+
+	// 构建摘要请求
+	summaryPrompt := fmt.Sprintf(`请将以下对话历史压缩为简洁摘要，保留关键信息（用户需求、已解决的问题、重要结论、偏好等），去除寒暄和重复内容，用第三人称叙述。摘要应控制在200字以内。
+
+对话历史：
+%s
+
+摘要：`, history.String())
+
+	reqBody := CatRequest{
+		Model: s.Agent.Model,
+		Messages: []interface{}{
+			map[string]interface{}{
+				"role":    "system",
+				"content": "你是一个对话摘要助手，负责将长对话压缩为简洁的摘要。",
+			},
+			map[string]interface{}{
+				"role":    "user",
+				"content": summaryPrompt,
+			},
+		},
+		Stream: false, // 摘要不需要流式
+	}
+
+	jsonData, err := json.Marshal(reqBody)
+	if err != nil {
+		return "", fmt.Errorf("序列化失败: %w", err)
+	}
+
+	url := s.Agent.BaseUrl + "/v1/chat/completions"
+	req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewBuffer(jsonData))
+	if err != nil {
+		return "", fmt.Errorf("创建请求失败: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+s.Agent.ApiKey)
+
+	client := &http.Client{Timeout: 30 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("请求失败: %w", err)
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return "", fmt.Errorf("读取响应失败: %w", err)
+	}
+
+	var catResp CatResponse
+	if err := json.Unmarshal(body, &catResp); err != nil {
+		return "", fmt.Errorf("解析响应失败: %w", err)
+	}
+
+	if len(catResp.Choices) == 0 {
+		return "", fmt.Errorf("响应中没有 choices")
+	}
+
+	return strings.TrimSpace(catResp.Choices[0].Message.Message), nil
+}
+
+// TrimWithSummary 修剪消息并生成摘要
+// 当消息数超过 MaxHistory 时，总结将被修剪的旧消息，
+// 将摘要作为 system 消息插入开头，然后保留最近的对话。
+func (a *Agent) TrimWithSummary(ctx context.Context) error {
+	if len(a.Messages) <= a.MaxHistory {
+		return nil
+	}
+
+	difference := len(a.Messages) - a.MaxHistory
+	// 找到安全的切分点（在 user 消息处切分，避免破坏 tool_calls 配对）
+	startIdxR := difference
+	startIdxL := startIdxR - 1
+	outIdx := -1
+	for startIdxL >= 1 || startIdxR < len(a.Messages) {
+		if startIdxL >= 1 {
+			if a.Messages[startIdxL].Role == "user" {
+				outIdx = startIdxL
+				break
+			}
+			startIdxL--
+		}
+		if startIdxR < len(a.Messages) {
+			if a.Messages[startIdxR].Role == "user" {
+				outIdx = startIdxR
+				break
+			}
+			startIdxR++
+		}
+	}
+
+	if outIdx == -1 {
+		// 找不到安全切分点，退化为直接修剪
+		a.Messages = append([]Message{a.Messages[0]}, a.Messages[difference:]...)
+		return nil
+	}
+
+	// 需要摘要的消息（system 之后的到切分点之前）
+	toSummarize := a.Messages[1:outIdx]
+	if len(toSummarize) == 0 {
+		a.Messages = append([]Message{a.Messages[0]}, a.Messages[outIdx:]...)
+		return nil
+	}
+
+	log.Info("正在生成上下文摘要...", "messages", len(toSummarize))
+
+	summarizer := &Summarizer{Agent: a}
+	summary, err := summarizer.Summarize(ctx, toSummarize)
+	if err != nil {
+		log.Warn("摘要生成失败，退化为直接修剪", "err", err)
+		a.Messages = append([]Message{a.Messages[0]}, a.Messages[outIdx:]...)
+		return nil
+	}
+
+	log.Info("摘要生成成功", "summary", summary)
+
+	// 构建新消息列表：system + 摘要 system + 保留的最近消息
+	summaryMsg := Message{
+		Role:    "system",
+		Message: fmt.Sprintf("以下是之前对话的摘要：\n%s", summary),
+	}
+
+	newMessages := []Message{a.Messages[0], summaryMsg}
+	newMessages = append(newMessages, a.Messages[outIdx:]...)
+	a.Messages = newMessages
+
+	// 如果启用了记忆，更新会话摘要
+	if a.EnableMemory && a.CurrentSession != nil {
+		a.MemoryStore.SetSummary(a.CurrentSession.ID, summary)
+	}
+
+	return nil
+}

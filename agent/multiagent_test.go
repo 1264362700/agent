@@ -1,0 +1,135 @@
+package agent
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+// newTestAgent 构造一个不依赖真实 LLM 的主 Agent 骨架（只测结构逻辑）
+func newTestAgent(t *testing.T) *Agent {
+	t.Helper()
+	a := NewAgent()
+	a.Model = "test-model"
+	a.BaseUrl = "http://127.0.0.1:1" // 不存在的地址，确保测试不会真调 LLM
+	a.ApiKey = "test"
+	return a
+}
+
+func TestNewChildAgentExcludesSubAgents(t *testing.T) {
+	a := newTestAgent(t)
+	if err := a.Register(&stubTool{name: "calc"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.EnableMultiAgent(); err != nil {
+		t.Fatalf("EnableMultiAgent failed: %v", err)
+	}
+
+	child, err := a.newChildAgent()
+	if err != nil {
+		t.Fatalf("newChildAgent failed: %v", err)
+	}
+
+	// 子 Agent 不应继承任何 SubAgentTool（防递归）
+	tools := child.registry.GetAllTools()
+	for name := range tools {
+		if name == "researcher" || name == "coder" || name == "reviewer" {
+			t.Errorf("child agent should not inherit SubAgentTool %q", name)
+		}
+	}
+	// 子 Agent 应继承普通插件
+	if _, ok := tools["calc"]; !ok {
+		t.Errorf("child agent should inherit normal tool %q", "calc")
+	}
+	// 子 Agent 配置继承
+	if child.Model != a.Model || child.BaseUrl != a.BaseUrl {
+		t.Errorf("child config mismatch: model=%s baseUrl=%s", child.Model, child.BaseUrl)
+	}
+	if child.MaxStep != subAgentMaxStep {
+		t.Errorf("child MaxStep = %d, want %d", child.MaxStep, subAgentMaxStep)
+	}
+}
+
+func TestSubAgentToolValidation(t *testing.T) {
+	a := newTestAgent(t)
+	sub := &SubAgentTool{
+		Name:         "tester",
+		RoleDesc:     "测试专家",
+		SystemPrompt: "你是测试专家",
+		parent:       a,
+	}
+
+	// 非法 JSON
+	if _, err := sub.Execute("not-json"); err == nil {
+		t.Errorf("expected error for invalid json")
+	}
+	// 空 task
+	if _, err := sub.Execute(`{"task": "  "}`); err == nil {
+		t.Errorf("expected error for empty task")
+	}
+	// Definition 结构
+	def := sub.Definition()
+	if def.Name != "tester" || def.Description != "测试专家" {
+		t.Errorf("definition mismatch: %+v", def)
+	}
+}
+
+func TestSubAgentToolExecutesChild(t *testing.T) {
+	// 用本地 httptest 模拟一个不做工具调用、直接回复的 LLM
+	server := newMockLLMServer(t, mockLLMConfig{
+		content: "调研完成：GoAgent 是一个 Go 语言 AI Agent 学习项目。",
+	})
+	defer server.Close()
+
+	a := NewAgent()
+	a.Model = "mock"
+	a.ApiKey = "test"
+	a.BaseUrl = server.URL
+
+	sub := &SubAgentTool{
+		Name:         "researcher",
+		RoleDesc:     "调研专家",
+		SystemPrompt: "你是调研专家",
+		parent:       a,
+	}
+	out, err := sub.Execute(`{"task": "调研 GoAgent 项目"}`)
+	if err != nil {
+		t.Fatalf("Execute failed: %v", err)
+	}
+	if !strings.Contains(out, "调研完成") || !strings.Contains(out, "researcher") {
+		t.Errorf("unexpected output: %s", out)
+	}
+}
+
+func TestRAGNotInheritedByChild(t *testing.T) {
+	// 建一个临时知识库
+	dir := t.TempDir()
+	doc := "# 说明\n\nGoAgent 支持多智能体协同。"
+	if err := os.WriteFile(filepath.Join(dir, "a.md"), []byte(doc), 0644); err != nil {
+		t.Fatal(err)
+	}
+	a := newTestAgent(t)
+	store := NewRAGStore(nil)
+	store.UseTFIDF = true
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := store.LoadDirectory(ctx, dir); err != nil {
+		t.Fatal(err)
+	}
+	a.RAGStore = store
+	a.EnableRAG = true
+
+	child, err := a.newChildAgent()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if child.RAGStore != nil || child.EnableRAG {
+		t.Errorf("child should not inherit RAG store")
+	}
+	if child.MemoryStore != nil || child.EnableMemory {
+		t.Errorf("child should not inherit memory store")
+	}
+}

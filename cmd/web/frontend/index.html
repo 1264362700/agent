@@ -1,0 +1,135 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>GoAgent — Web UI</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; background: #0f172a; color: #f8fafc; height: 100vh; display: flex; flex-direction: column; overflow: hidden; }
+  header { background: #1e293b; border-bottom: 1px solid #334155; padding: 12px 20px; display: flex; align-items: center; gap: 12px; flex-shrink: 0; }
+  header h1 { font-size: 16px; font-weight: 600; letter-spacing: 0.5px; }
+  .badge { font-size: 11px; background: #3b82f6; color: #fff; padding: 2px 8px; border-radius: 10px; margin-left: auto; }
+  .rag-pill { font-size: 11px; background: #334155; color: #94a3b8; padding: 2px 8px; border-radius: 10px; margin-left: 8px; }
+  .main { display: flex; flex: 1; overflow: hidden; }
+  .sidebar { width: 260px; background: #1e293b; border-right: 1px solid #334155; display: flex; flex-direction: column; flex-shrink: 0; overflow: hidden; }
+  .sidebar h2 { font-size: 13px; color: #94a3b8; padding: 12px 16px; text-transform: uppercase; letter-spacing: 0.5px; flex-shrink: 0; }
+  .sidebar .actions { display: flex; gap: 6px; padding: 8px 12px; border-bottom: 1px solid #334155; flex-shrink: 0; }
+  .sidebar .actions button { flex: 1; background: #334155; border: 1px solid #475569; color: #f8fafc; border-radius: 6px; padding: 6px 10px; font-size: 12px; cursor: pointer; }
+  .sidebar .actions button:hover { background: #475569; }
+  .sidebar .actions button.new { background: #3b82f6; border-color: #3b82f6; }
+  .sidebar .actions button.new:hover { background: #2563eb; }
+  #sessions { overflow-y: auto; flex: 1; padding: 8px 0; }
+  .session { padding: 10px 16px; cursor: pointer; font-size: 13px; border-bottom: 1px solid #1e293b; display: flex; justify-content: space-between; align-items: center; }
+  .session:hover { background: #334155; }
+  .session.active { background: #3b82f622; border-left: 3px solid #3b82f6; }
+  .session .title { flex: 1; }
+  .session .meta { font-size: 11px; color: #64748b; margin-left: 8px; white-space: nowrap; }
+  .session .del { color: #ef4444; font-size: 11px; margin-left: 8px; display: none; }
+  .session:hover .del { display: inline; }
+  .session .del:hover { color: #f87171; }
+  #chat { flex: 1; overflow-y: auto; padding: 20px; display: flex; flex-direction: column; gap: 14px; }
+  .msg { max-width: 72%; padding: 10px 14px; border-radius: 12px; line-height: 1.5; font-size: 14px; }
+  .msg.user { align-self: flex-end; background: #2563eb; color: #fff; border-bottom-right-radius: 2px; }
+  .msg.agent { align-self: flex-start; background: #334155; color: #e2e8f0; border-bottom-left-radius: 2px; border: 1px solid #475569; }
+  .msg.error { background: #7f1d1d; border-color: #991b1b; }
+  .typing { font-size: 13px; color: #94a3b8; font-style: italic; align-self: flex-start; padding: 6px 14px; }
+  .empty { align-self: center; color: #64748b; margin-top: 40px; font-size: 14px; }
+  footer { background: #1e293b; border-top: 1px solid #334155; padding: 10px 20px; flex-shrink: 0; display: flex; gap: 10px; align-items: center; }
+  #input { flex: 1; background: #0f172a; border: 1px solid #334155; border-radius: 8px; color: #f8fafc; padding: 10px 14px; font-size: 14px; outline: none; resize: vertical; min-height: 38px; max-height: 120px; }
+  #input:focus { border-color: #3b82f6; }
+  button.send { background: #3b82f6; color: #fff; border: none; border-radius: 8px; padding: 0 20px; font-size: 14px; font-weight: 600; cursor: pointer; flex-shrink: 0; }
+  button.send:hover { background: #2563eb; }
+  button.send:disabled { opacity: 0.5; cursor: not-allowed; }
+  .tools { font-size: 11px; color: #64748b; margin-top: 6px; }
+  .prompt-pill { font-size: 11px; color: #64748b; margin-top: 6px; }
+  .modal-backdrop { position: fixed; inset: 0; background: rgba(0,0,0,0.45); z-index: 50; }
+  .modal-content { position: fixed; left: 50%; top: 50%; transform: translate(-50%,-50%); width: 420px; background: #1e293b; border: 1px solid #475569; border-radius: 10px; z-index: 60; box-shadow: 0 20px 25px -5px rgba(0,0,0,0.3); }
+  .modal-header { padding: 14px 18px; font-weight: 600; border-bottom: 1px solid #334155; font-size: 15px; }
+  .modal-body { padding: 16px 18px; }
+  .modal-body label { display: block; font-size: 12px; color: #94a3b8; margin-bottom: 6px; }
+  .modal-body input { width: 100%; background: #0f172a; border: 1px solid #334155; border-radius: 6px; color: #f8fafc; padding: 8px 10px; font-size: 13px; box-sizing: border-box; margin-bottom: 10px; }
+  .modal-body .hint { font-size: 11px; color: #64748b; margin: 0; }
+  .modal-footer { display: flex; justify-content: flex-end; gap: 8px; padding: 12px 18px; border-top: 1px solid #334155; }
+  .modal-footer button { border: none; border-radius: 6px; padding: 6px 14px; font-size: 13px; cursor: pointer; }
+  #btnRagCancel { background: #334155; color: #f8fafc; }
+  #btnRagCancel:hover { background: #475569; }
+  #btnRagSave { background: #3b82f6; color: #fff; }
+  #btnRagSave:hover { background: #2563eb; }
+  .attach-list { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 6px; }
+  .attach-item { display: flex; align-items: center; gap: 6px; background: #334155; border: 1px solid #475569; border-radius: 6px; padding: 4px 8px; font-size: 12px; color: #f8fafc; max-width: 200px; }
+  .attach-item img { width: 16px; height: 16px; border-radius: 2px; flex-shrink: 0; }
+  .attach-item .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+  .attach-item .remove { color: #f87171; cursor: pointer; font-weight: bold; flex-shrink: 0; }
+  #fileInput { display: none; }
+  .btn-attach { background: #334155; border: 1px solid #475569; color: #f8fafc; border-radius: 6px; padding: 0 10px; font-size: 14px; cursor: pointer; flex-shrink: 0; }
+  .btn-attach:hover { background: #475569; }
+</style>
+</head>
+<body>
+<header>
+  <h1>GoAgent</h1>
+  <span class="badge">Web UI</span>
+  <button id="btnPrompt" class="rag-pill" title="设置系统提示词">系统提示词</button>
+  <button id="btnRag" class="rag-pill" title="设置本地知识库目录">知识库</button>
+  <span id="ragStatus" class="rag-pill">RAG: 未加载</span>
+</header>
+<div class="main">
+  <div class="sidebar">
+    <h2>会话</h2>
+    <div class="actions">
+      <button id="btnNew" class="new">新建</button>
+      <button id="btnDel">删除</button>
+    </div>
+    <div id="sessions"></div>
+  </div>
+  <div id="chat">
+    <div class="empty">选择或新建一个会话开始对话</div>
+  </div>
+</div>
+<footer>
+  <textarea id="input" placeholder="输入你的问题…"></textarea>
+  <input type="file" id="fileInput" multiple accept="image/*,.pdf,.txt,.md,.doc,.docx">
+  <button type="button" class="btn-attach" id="btnAttach" title="附加文件">📎</button>
+  <button class="send" id="send">发送</button>
+</footer>
+<div class="attach-list" id="attachList"></div>
+<div class="tools" id="tools"></div>
+<script src="/app.js"></script>
+
+<!-- RAG 目录设置弹窗 -->
+<div id="ragModal" class="modal" style="display:none;">
+  <div class="modal-backdrop"></div>
+  <div class="modal-content">
+    <div class="modal-header">本地知识库目录</div>
+    <div class="modal-body">
+      <label>目录路径</label>
+      <input type="text" id="ragDirInput" placeholder="例如 D:\knowledge 或 ./knowledge">
+      <p class="hint">为空则使用默认 ./knowledge；支持 .txt/.md 文件。</p>
+    </div>
+    <div class="modal-footer">
+      <button id="btnRagCancel">取消</button>
+      <button id="btnRagSave">保存</button>
+    </div>
+  </div>
+</div>
+
+<!-- 系统提示词设置弹窗 -->
+<div id="promptModal" class="modal" style="display:none;">
+  <div class="modal-backdrop"></div>
+  <div class="modal-content" style="width: 520px;">
+    <div class="modal-header">系统提示词</div>
+    <div class="modal-body">
+      <label>提示词内容</label>
+      <textarea id="promptInput" rows="6" placeholder="例如：你是一个专业、友好的AI助手"></textarea>
+      <p class="hint">修改后会立即应用到当前会话的 System 消息。</p>
+    </div>
+    <div class="modal-footer">
+      <button id="btnPromptCancel">取消</button>
+      <button id="btnPromptSave">保存</button>
+    </div>
+  </div>
+</div>
+</body>
+</html>
+

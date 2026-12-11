@@ -1,0 +1,271 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>GoAgent — 桌面端</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; background: #0f172a; color: #f8fafc; height: 100vh; display: flex; flex-direction: column; overflow: hidden; }
+  header { background: #1e293b; border-bottom: 1px solid #334155; padding: 12px 20px; display: flex; align-items: center; gap: 12px; flex-shrink: 0; }
+  header h1 { font-size: 16px; font-weight: 600; letter-spacing: 0.5px; }
+  .badge { font-size: 11px; background: #3b82f6; color: #fff; padding: 2px 8px; border-radius: 10px; margin-left: auto; }
+  .main { display: flex; flex: 1; overflow: hidden; }
+  .sidebar { width: 260px; background: #1e293b; border-right: 1px solid #334155; display: flex; flex-direction: column; flex-shrink: 0; overflow: hidden; }
+  .sidebar h2 { font-size: 13px; color: #94a3b8; padding: 12px 16px; text-transform: uppercase; letter-spacing: 0.5px; flex-shrink: 0; }
+  .sidebar .actions { display: flex; gap: 6px; padding: 8px 12px; border-bottom: 1px solid #334155; flex-shrink: 0; }
+  .sidebar .actions button { flex: 1; background: #334155; border: 1px solid #475569; color: #f8fafc; border-radius: 6px; padding: 6px 10px; font-size: 12px; cursor: pointer; }
+  .sidebar .actions button:hover { background: #475569; }
+  .sidebar .actions button.new { background: #3b82f6; border-color: #3b82f6; }
+  .sidebar .actions button.new:hover { background: #2563eb; }
+  #sessions { overflow-y: auto; flex: 1; padding: 8px 0; }
+  .session { padding: 10px 16px; cursor: pointer; font-size: 13px; border-bottom: 1px solid #1e293b; display: flex; justify-content: space-between; align-items: center; }
+  .session:hover { background: #334155; }
+  .session.active { background: #3b82f622; border-left: 3px solid #3b82f6; }
+  .session .title { flex: 1; }
+  .session .meta { font-size: 11px; color: #64748b; margin-left: 8px; white-space: nowrap; }
+  .session .del { color: #ef4444; font-size: 11px; margin-left: 8px; display: none; }
+  .session:hover .del { display: inline; }
+  .session .del:hover { color: #f87171; }
+  #chat { flex: 1; overflow-y: auto; padding: 20px; display: flex; flex-direction: column; gap: 14px; }
+  .msg { max-width: 72%; padding: 10px 14px; border-radius: 12px; line-height: 1.5; font-size: 14px; }
+  .msg.user { align-self: flex-end; background: #2563eb; color: #fff; border-bottom-right-radius: 2px; }
+  .msg.agent { align-self: flex-start; background: #334155; color: #e2e8f0; border-bottom-left-radius: 2px; border: 1px solid #475569; }
+  .msg.error { background: #7f1d1d; border-color: #991b1b; }
+  .typing { font-size: 13px; color: #94a3b8; font-style: italic; align-self: flex-start; padding: 6px 14px; }
+  .empty { align-self: center; color: #64748b; margin-top: 40px; font-size: 14px; }
+  footer { background: #1e293b; border-top: 1px solid #334155; padding: 10px 20px; flex-shrink: 0; display: flex; gap: 10px; align-items: center; }
+  #input { flex: 1; background: #0f172a; border: 1px solid #334155; border-radius: 8px; color: #f8fafc; padding: 10px 14px; font-size: 14px; outline: none; resize: vertical; min-height: 38px; max-height: 120px; }
+  #input:focus { border-color: #3b82f6; }
+  button.send { background: #3b82f6; color: #fff; border: none; border-radius: 8px; padding: 0 20px; font-size: 14px; font-weight: 600; cursor: pointer; flex-shrink: 0; }
+  button.send:hover { background: #2563eb; }
+  button.send:disabled { opacity: 0.5; cursor: not-allowed; }
+  .tools { font-size: 11px; color: #64748b; margin-top: 6px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>GoAgent</h1>
+  <span class="badge">桌面端 · Wails v3</span>
+</header>
+<div class="main">
+  <div class="sidebar">
+    <h2>会话</h2>
+    <div class="actions">
+      <button id="btnNew" class="new">新建</button>
+      <button id="btnDel">删除</button>
+    </div>
+    <div id="sessions"></div>
+  </div>
+  <div id="chat">
+    <div class="empty">选择或新建一个会话开始对话</div>
+  </div>
+</div>
+<footer>
+  <textarea id="input" placeholder="输入你的问题…"></textarea>
+  <button class="send" id="send">发送</button>
+</footer>
+<div class="tools" id="tools"></div>
+<script>
+const input = document.getElementById('input');
+const send = document.getElementById('send');
+const chat = document.getElementById('chat');
+let empty = chat.querySelector('.empty');
+const toolsEl = document.getElementById('tools');
+const sessionsEl = document.getElementById('sessions');
+const btnNew = document.getElementById('btnNew');
+const btnDel = document.getElementById('btnDel');
+let busy = false;
+let currentSessionId = null;
+
+function escapeHtml(text) {
+  const div = document.createElement('div');
+  div.textContent = text;
+  return div.innerHTML;
+}
+
+function addMessage(text, kind) {
+  if (empty) { empty.remove(); empty = null; }
+  const div = document.createElement('div');
+  div.className = 'msg ' + kind;
+  div.innerHTML = escapeHtml(text).replace(/\\n/g, '<br>');
+  chat.appendChild(div);
+  chat.scrollTop = chat.scrollHeight;
+  return div;
+}
+
+function showTyping() {
+  const div = document.createElement('div');
+  div.className = 'typing';
+  div.textContent = 'Agent 思考中…';
+  div.id = 'typing';
+  chat.appendChild(div);
+  chat.scrollTop = chat.scrollHeight;
+  return div;
+}
+
+function removeTyping() {
+  const t = document.getElementById('typing');
+  if (t) t.remove();
+}
+
+async function loadSessions() {
+  try {
+    const data = await window.wails.runtime.Call.ByName('AgentService.ListSessions');
+    const sessions = data.sessions || [];
+    currentSessionId = data.current || null;
+    renderSessions(sessions);
+  } catch (e) {
+    sessionsEl.textContent = '无法获取会话列表：' + e.message;
+  }
+}
+
+function renderSessions(sessions) {
+  sessionsEl.innerHTML = '';
+  sessions.forEach(s => {
+    const div = document.createElement('div');
+    div.className = 'session' + (s.id === currentSessionId ? ' active' : '');
+    div.innerHTML =
+      '<span class="title">' + escapeHtml(s.title) + '</span>' +
+      '<span class="meta">' + escapeHtml(s.updated_at || s.UpdatedAt || '') + '</span>' +
+      '<span class="del" data-id="' + s.id + '">×</span>';
+    div.querySelector('.title').addEventListener('click', () => switchSession(s.id));
+    div.addEventListener('click', (e) => {
+      if (e.target.classList.contains('del')) return;
+      switchSession(s.id);
+    });
+    div.querySelector('.del').addEventListener('click', (e) => {
+      e.stopPropagation();
+      deleteSession(s.id);
+    });
+    sessionsEl.appendChild(div);
+  });
+}
+
+async function switchSession(id) {
+  if (busy) return;
+  try {
+    const data = await window.wails.runtime.Call.ByName('AgentService.SwitchSession', { id: id });
+    if (data.error) {
+      addMessage(data.error, 'agent error');
+      return;
+    }
+    currentSessionId = id;
+    while (chat.firstChild) chat.removeChild(chat.firstChild);
+    const emptyDiv = document.createElement('div');
+    emptyDiv.className = 'empty';
+    emptyDiv.textContent = '会话已切换，发送一条消息继续对话';
+    chat.appendChild(emptyDiv);
+    loadSessions();
+  } catch (e) {
+    addMessage('调用失败：' + e.message, 'agent error');
+  }
+}
+
+async function newSession() {
+  if (busy) return;
+  const title = prompt('会话标题', '新会话');
+  if (title === null) return;
+  try {
+    const data = await window.wails.runtime.Call.ByName('AgentService.NewSession', { title: title });
+    if (data.error) {
+      addMessage(data.error, 'agent error');
+      return;
+    }
+    currentSessionId = data.id;
+    while (chat.firstChild) chat.removeChild(chat.firstChild);
+    const emptyDiv = document.createElement('div');
+    emptyDiv.className = 'empty';
+    emptyDiv.textContent = '新会话已创建，发送一条消息开始对话';
+    chat.appendChild(emptyDiv);
+    loadSessions();
+  } catch (e) {
+    addMessage('调用失败：' + e.message, 'agent error');
+  }
+}
+
+async function deleteSession(id) {
+  if (!confirm('确定删除这个会话吗？')) return;
+  try {
+    const data = await window.wails.runtime.Call.ByName('AgentService.DeleteSession', { id: id });
+    if (data.error) {
+      addMessage(data.error, 'agent error');
+      return;
+    }
+    if (currentSessionId === id) {
+      currentSessionId = null;
+      while (chat.firstChild) chat.removeChild(chat.firstChild);
+      const emptyDiv = document.createElement('div');
+      emptyDiv.className = 'empty';
+      emptyDiv.textContent = '当前会话已删除，请新建或切换会话';
+      chat.appendChild(emptyDiv);
+    }
+    loadSessions();
+  } catch (e) {
+    addMessage('调用失败：' + e.message, 'agent error');
+  }
+}
+
+async function loadTools() {
+  try {
+    const list = await window.wails.runtime.Call.ByName('AgentService.ListTools');
+    const names = (list || []).map(t => t.Name + (t.Description ? ' (' + t.Description + ')' : '')).join(' · ');
+    toolsEl.textContent = '可用工具：' + names || '无';
+  } catch (e) {
+    toolsEl.textContent = '无法获取工具列表：' + e.message;
+  }
+}
+
+async function sendMessage() {
+  if (busy) return;
+  const text = input.value.trim();
+  if (!text) return;
+  busy = true;
+  send.disabled = true;
+  addMessage(text, 'user');
+  input.value = '';
+  input.style.height = 'auto';
+  const typing = showTyping();
+
+  try {
+    const res = await window.wails.runtime.Call.ByName('AgentService.Chat', text);
+    removeTyping();
+    if (res.error) {
+      addMessage(res.error, 'agent error');
+    } else {
+      addMessage(res.response || '(空回复)', 'agent');
+    }
+  } catch (e) {
+    removeTyping();
+    addMessage('调用失败：' + e.message, 'agent error');
+  } finally {
+    busy = false;
+    send.disabled = false;
+    input.focus();
+  }
+}
+
+send.addEventListener('click', sendMessage);
+input.addEventListener('keydown', function (e) {
+  if (e.key === 'Enter' && !e.shiftKey) {
+    e.preventDefault();
+    sendMessage();
+  }
+});
+input.addEventListener('input', function () {
+  this.style.height = 'auto';
+  this.style.height = Math.min(this.scrollHeight, 120) + 'px';
+});
+
+btnNew.addEventListener('click', newSession);
+btnDel.addEventListener('click', () => {
+  if (!currentSessionId) return;
+  deleteSession(currentSessionId);
+});
+
+input.focus();
+loadSessions();
+loadTools();
+</script>
+</body>
+</html>

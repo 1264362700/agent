@@ -1,0 +1,18 @@
+# Environment & secrets
+.env
+.env.*
+
+# Build outputs & binaries
+*.exe
+*.out
+*.log
+coverage.out
+
+# IDE & OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Runtime uploads
+uploads/
