@@ -2,6 +2,10 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -63,11 +67,11 @@ func TestSubAgentToolValidation(t *testing.T) {
 	}
 
 	// 非法 JSON
-	if _, err := sub.Execute("not-json"); err == nil {
+	if _, err := sub.Execute(context.Background(), "not-json"); err == nil {
 		t.Errorf("expected error for invalid json")
 	}
 	// 空 task
-	if _, err := sub.Execute(`{"task": "  "}`); err == nil {
+	if _, err := sub.Execute(context.Background(), `{"task": "  "}`); err == nil {
 		t.Errorf("expected error for empty task")
 	}
 	// Definition 结构
@@ -95,7 +99,7 @@ func TestSubAgentToolExecutesChild(t *testing.T) {
 		SystemPrompt: "你是调研专家",
 		parent:       a,
 	}
-	out, err := sub.Execute(`{"task": "调研 GoAgent 项目"}`)
+	out, err := sub.Execute(context.Background(), `{"task": "调研 GoAgent 项目"}`)
 	if err != nil {
 		t.Fatalf("Execute failed: %v", err)
 	}
@@ -131,5 +135,70 @@ func TestRAGNotInheritedByChild(t *testing.T) {
 	}
 	if child.MemoryStore != nil || child.EnableMemory {
 		t.Errorf("child should not inherit memory store")
+	}
+}
+
+func TestSubAgentReceivesSystemPromptAndLeastPrivilege(t *testing.T) {
+	var capturedSystem string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var req struct {
+			Messages []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		if err := json.Unmarshal(body, &req); err == nil && len(req.Messages) > 0 {
+			if req.Messages[0].Role == "system" {
+				capturedSystem = req.Messages[0].Content
+			}
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte(`data: {"choices":[{"index":0,"delta":{"content":"ok"}}]}` + "\n\n"))
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer srv.Close()
+
+	a := NewAgent()
+	a.Model = "mock"
+	a.ApiKey = "test"
+	a.BaseUrl = srv.URL
+	a.OnToolConfirm = func(call ToolCall) (bool, string) { return true, "" }
+	_ = a.Register(&stubTool{name: "read_file"})
+	_ = a.Register(&stubTool{name: "run_command"})
+	_ = a.Register(&stubTool{name: "write_file"})
+	if err := a.EnableMultiAgent(); err != nil {
+		t.Fatal(err)
+	}
+
+	revTool, err := a.registry.GetTool("reviewer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	revSub := revTool.(*SubAgentTool)
+	if _, err := revSub.Execute(context.Background(), `{"task": "审查代码"}`); err != nil {
+		t.Fatalf("reviewer execute failed: %v", err)
+	}
+	if !strings.Contains(capturedSystem, "审稿专家") {
+		t.Errorf("expected reviewer system prompt to be sent, got: %q", capturedSystem)
+	}
+
+	// 验证最小权限隔离和 OnToolConfirm 继承
+	child, err := a.newChildAgentWithConfig(revSub.SystemPrompt, revSub.AllowedTools)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if child.OnToolConfirm == nil {
+		t.Errorf("expected child to inherit OnToolConfirm")
+	}
+	tools := child.registry.GetAllTools()
+	if _, ok := tools["read_file"]; !ok {
+		t.Errorf("expected reviewer to have read_file")
+	}
+	if _, ok := tools["run_command"]; ok {
+		t.Errorf("reviewer should not have run_command")
+	}
+	if _, ok := tools["write_file"]; ok {
+		t.Errorf("reviewer should not have write_file")
 	}
 }

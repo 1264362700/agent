@@ -2,6 +2,7 @@ package plugins
 
 import (
     "agent/tool"
+    "context"
     "time"
 )
 
@@ -20,7 +21,7 @@ func (t *Time) Definition() tool.ToolDefinition {
 
 }
 
-func (t *Time) Execute(argument string) (string, error) {
+func (t *Time) Execute(ctx context.Context, argument string) (string, error) {
     timeStr := time.Now()
     return timeStr.Format("2006-01-02 15:04:05"), nil
 }

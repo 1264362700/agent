@@ -2,6 +2,7 @@ package plugins
 
 import (
 	"agent/tool"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -49,7 +50,7 @@ type wttrResponse struct {
 	} `json:"weather"`
 }
 
-func (w *Weather) Execute(argument string) (string, error) {
+func (w *Weather) Execute(ctx context.Context, argument string) (string, error) {
 	var args WeatherArgs
 	if err := json.Unmarshal([]byte(argument), &args); err != nil {
 		return "", fmt.Errorf("参数解析失败: %w", err)
@@ -62,7 +63,7 @@ func (w *Weather) Execute(argument string) (string, error) {
 	apiURL := fmt.Sprintf("https://wttr.in/%s?format=j1&lang=zh", url.PathEscape(args.City))
 
 	client := &http.Client{Timeout: 10 * time.Second}
-	req, err := http.NewRequest("GET", apiURL, nil)
+	req, err := http.NewRequestWithContext(ctx, "GET", apiURL, nil)
 	if err != nil {
 		return "", fmt.Errorf("创建请求失败: %w", err)
 	}

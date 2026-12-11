@@ -73,4 +73,12 @@
 
 - [x] **多智能体协同（Multi-Agent）**：主从派发模式（Orchestrator-Workers）。`agent/multiagent.go`：`SubAgentTool` 把子 Agent 包装成工具注册进主 Agent，主模型通过 Function Calling 决定派发；默认专家团 researcher/coder/reviewer 各有人设 system prompt；子 Agent 继承模型配置与普通插件，但不继承 SubAgentTool（防递归）、不继承记忆与 RAG（即用即弃）；主循环的 WaitGroup 并发调度使多个子 Agent 并行执行；子 Agent 失败时错误回传主模型触发自我修正；单任务 180s 超时熔断。单元测试覆盖防递归、参数校验、端到端派发（mock LLM SSE）与配置隔离。
 - [x] **接入 MCP（Model Context Protocol）协议**：对接 mark3labs/mcp-go SDK（stdio 传输，JSON-RPC）。`agent/mcp.go`：`NewStdioMCPClient` 启动服务端进程并完成 initialize → tools/list 握手；`MCPToolWrapper` 把服务端工具包装成本地 `tool.Tool` 注册进主 Agent 注册中心；`Agent.EnableMCP(command, args...)` 接入。`main.go` 读取 `MCP_COMMAND` / `MCP_ARGS` 环境变量自动启用。单元测试 `agent/mcp_test.go` 覆盖初始化握手、工具列表、工具调用、空参、超时熔断（mock MCPCaller）；`agent/testdata/mock_mcp_server/` 为 stdio JSON-RPC mock 服务端。`go vet` / `go test` / `go build` 全部通过。
-- [ ] **可观测性与评估**：统计 Token 消耗量、耗时分布与工具调用成功率。
+- [x] **可观测性与评估**：`agent/metrics.go` 线程安全统计 LLM 请求次数、失败数、Prompt/Completion/Total Token 消耗（SSE `stream_options.include_usage`）、平均延迟与各工具调用次数/成功率/平均耗时；CLI `/stats` 与 Web/Desktop 指标弹窗实时展示。
+
+---
+
+## 阶段七：工程化收口与统一 UI 升级（已完成 ✅）
+
+- [x] **P0 核心引擎修复**：`tool.Tool` 透传 `context.Context` 消除 goroutine 泄漏；`agent/request.go` 合并流式/非流式、严格校验 HTTP 状态码、复用 `a.Client`；`agent/multiagent.go` 真正注入专家 `SystemPrompt`、按角色最小权限分配工具集并继承 `OnToolConfirm`/`OnToolEvent`。
+- [x] **P1 智能度与安全加固**：`agent/prompt.go` 注入环境与协作规范；`agent/rag.go` 增加相似度阈值过滤并工具化为 `search_knowledge`；`agent/summarize.go` 引入 Token 预算触发摘要并剥离持久化大体积 Base64；`plugins/filesandbox.go` 增加 `EvalSymlinks` 防符号链接逃逸，`plugins/runcommand.go` 默认移除通用 shell 解释器。
+- [x] **P2 统一装配与高颜值 UI**：`bootstrap/bootstrap.go` 消除 CLI/Web/Desktop 三端重复装配；`ui/` + `server/server.go` 实现 Web 与 Desktop 100% 一致的深/浅双主题界面、Markdown/代码块复制、可折叠实时工具卡片、高风险工具弹窗审批与历史会话回显。

@@ -2,6 +2,7 @@ package plugins
 
 import (
     "agent/tool"
+    "context"
     "encoding/json"
     "fmt"
 )
@@ -22,7 +23,7 @@ type CalculatorArgs struct {
     Operation string  `json:"operation"`
 }
 
-func (c *Calculator) Execute(arguments string) (string, error) {
+func (c *Calculator) Execute(ctx context.Context, arguments string) (string, error) {
     var args CalculatorArgs
     err := json.Unmarshal([]byte(arguments), &args)
     if err != nil {

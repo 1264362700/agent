@@ -151,7 +151,7 @@ func TestMCPToolWrapperExecute(t *testing.T) {
 	if got := w.Definition().Name; got != "add" {
 		t.Fatalf("expected name add, got %s", got)
 	}
-	out, err := w.Execute(`{"a": 1, "b": 2}`)
+	out, err := w.Execute(context.Background(), `{"a": 1, "b": 2}`)
 	if err != nil {
 		t.Fatalf("execute: %v", err)
 	}
@@ -162,7 +162,7 @@ func TestMCPToolWrapperExecute(t *testing.T) {
 
 func TestMCPToolWrapperEmptyArgs(t *testing.T) {
 	w := &MCPToolWrapper{client: &mockMCPCaller{resp: "pong"}, name: "ping"}
-	out, err := w.Execute("")
+	out, err := w.Execute(context.Background(), "")
 	if err != nil {
 		t.Fatalf("execute empty args: %v", err)
 	}
@@ -179,7 +179,7 @@ func TestMCPClientCallTimeout(t *testing.T) {
 		name:   "slow",
 	}
 	start := time.Now()
-	_, err := w.Execute(`{"x": 1}`)
+	_, err := w.Execute(context.Background(), `{"x": 1}`)
 	elapsed := time.Since(start)
 	if err == nil {
 		t.Fatal("expected timeout error, got nil")

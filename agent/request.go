@@ -6,31 +6,42 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 )
 
-// CatRequest API请求结构。
-type CatRequest struct {
-	Model      string        `json:"model"`
-	Messages   []interface{} `json:"messages,omitempty"`
-	Tools      []ModelTool   `json:"tools,omitempty"`
-	ToolChoice string        `json:"tool_choice,omitempty"`
-	Stream     bool          `json:"stream,omitempty"`
+// StreamOptions 请求 SSE 流式返回时附加的选项（OpenAI 兼容）。
+type StreamOptions struct {
+	IncludeUsage bool `json:"include_usage"`
 }
+
+// CatRequest API 请求结构。
+type CatRequest struct {
+	Model         string         `json:"model"`
+	Messages      []interface{}  `json:"messages,omitempty"`
+	Tools         []ModelTool    `json:"tools,omitempty"`
+	ToolChoice    string         `json:"tool_choice,omitempty"`
+	Stream        bool           `json:"stream,omitempty"`
+	StreamOptions *StreamOptions `json:"stream_options,omitempty"`
+}
+
 type ModelTool struct {
 	Type     string              `json:"type"`
 	Function tool.ToolDefinition `json:"function"`
 }
 
-// CatResponse API响应结构。
+// CatResponse 非流式 API 响应结构（用于摘要等场景）。
 type CatResponse struct {
 	Choices []struct {
 		Message      Message `json:"message"`
 		FinishReason string  `json:"finish_reason"`
 	} `json:"choices"`
+	Usage *Usage `json:"usage,omitempty"`
 }
 
 type StreamChunk struct {
@@ -42,6 +53,7 @@ type StreamChunk struct {
 			ToolCalls []StreamToolCall `json:"tool_calls,omitempty"`
 		} `json:"delta"`
 	} `json:"choices"`
+	Usage *Usage `json:"usage,omitempty"`
 }
 
 type StreamToolCall struct {
@@ -56,9 +68,9 @@ type StreamToolCall struct {
 
 // contentPart OpenAI 多模态 content 的一部分（text 或 image_url）。
 type contentPart struct {
-	Type      string `json:"type"`
-	Text      string `json:"text,omitempty"`
-	ImageURL  *struct {
+	Type     string `json:"type"`
+	Text     string `json:"text,omitempty"`
+	ImageURL *struct {
 		URL    string `json:"url"`
 		Detail string `json:"detail,omitempty"`
 	} `json:"image_url,omitempty"`
@@ -109,169 +121,139 @@ func (a *Agent) buildOpenAIMessages() []interface{} {
 	return out
 }
 
-// 像大模型发送消息（流式）。
-func (a *Agent) sendMessage(ctx context.Context) (*Message, error) {
-	requestData := CatRequest{
-		Model:      a.Model,
-		Messages:   a.buildOpenAIMessages(),
-		Tools:      a.GetToolDefinitions(),
-		ToolChoice: "auto",
-		Stream:     true,
+func (a *Agent) httpClient() *http.Client {
+	if a.Client != nil {
+		return a.Client
 	}
-	jsonData, err := json.Marshal(requestData)
-	if err != nil {
-		return nil, fmt.Errorf("序列化请求失败: %w", err)
-	}
-	url := a.BaseUrl + "/v1/chat/completions"
-	req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewBuffer(jsonData))
-	if err != nil {
-		return nil, fmt.Errorf("创建 HTTP 请求失败: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+a.ApiKey)
-	client := &http.Client{Timeout: 60 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-
-	reader := bufio.NewReader(resp.Body)
-	var sb strings.Builder
-	toolMap := make(map[int]*ToolCall)
-	for {
-		line, err := reader.ReadString('\n')
-		if err != nil {
-			break
-		}
-		line = strings.TrimSpace(line)
-		if !strings.HasPrefix(line, "data:") {
-			continue
-		}
-		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-		// 🔴 关键退出条件：遇到 [DONE] 代表模型说完了！
-		if data == "[DONE]" {
-			break
-		}
-		var chunk StreamChunk
-		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
-			continue
-		}
-		if len(chunk.Choices) > 0 {
-			var delta = chunk.Choices[0].Delta
-			word := delta.Content
-			if word != "" {
-				sb.WriteString(word)
-			}
-			if len(delta.ToolCalls) > 0 {
-				for _, call := range delta.ToolCalls {
-					if toolMap[call.Index] == nil {
-						toolMap[call.Index] = &ToolCall{
-							ID:   call.ID,
-							Type: call.Type,
-							Function: Function{
-								Name:      call.Function.Name,
-								Arguments: "",
-							},
-						}
-					}
-					toolMap[call.Index].Function.Arguments += call.Function.Arguments
-				}
-			}
-		}
-	}
-	var finalTools []ToolCall
-	for i := 0; i < len(toolMap); i++ {
-		if t, ok := toolMap[i]; ok {
-			finalTools = append(finalTools, *t)
-		}
-	}
-	return &Message{
-		Message:   sb.String(),
-		Role:      "assistant",
-		ToolCalls: finalTools,
-	}, nil
+	return &http.Client{Timeout: 120 * time.Second}
 }
 
-// sendMessageStream 像 sendMessage，但把每条内容增量通过 onChunk 回调出去，供上层做逐字打字机显示。
+// sendMessage 向大模型发送请求（非流式回调，内部复用统一流式实现）。
+func (a *Agent) sendMessage(ctx context.Context) (*Message, error) {
+	return a.sendMessageStream(ctx, nil)
+}
+
+// sendMessageStream 向大模型发送流式请求，并将文本增量实时回调给 onChunk。
 func (a *Agent) sendMessageStream(ctx context.Context, onChunk func(string)) (*Message, error) {
+	start := time.Now()
+	var usage Usage
+	var reqErr error
+	defer func() {
+		a.Metrics.RecordLLM(usage, time.Since(start), reqErr)
+	}()
+
 	requestData := CatRequest{
-		Model:      a.Model,
-		Messages:   a.buildOpenAIMessages(),
-		Tools:      a.GetToolDefinitions(),
-		ToolChoice: "auto",
-		Stream:     true,
+		Model:         a.Model,
+		Messages:      a.buildOpenAIMessages(),
+		Tools:         a.GetToolDefinitions(),
+		ToolChoice:    "auto",
+		Stream:        true,
+		StreamOptions: &StreamOptions{IncludeUsage: true},
+	}
+	if len(requestData.Tools) == 0 {
+		requestData.ToolChoice = ""
 	}
 	jsonData, err := json.Marshal(requestData)
 	if err != nil {
-		return nil, fmt.Errorf("序列化请求失败: %w", err)
+		reqErr = fmt.Errorf("序列化请求失败: %w", err)
+		return nil, reqErr
 	}
-	url := a.BaseUrl + "/v1/chat/completions"
+
+	url := strings.TrimRight(a.BaseUrl, "/") + "/v1/chat/completions"
 	req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewBuffer(jsonData))
 	if err != nil {
-		return nil, fmt.Errorf("创建 HTTP 请求失败: %w", err)
+		reqErr = fmt.Errorf("创建 HTTP 请求失败: %w", err)
+		return nil, reqErr
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+a.ApiKey)
-	client := &http.Client{Timeout: 60 * time.Second}
-	resp, err := client.Do(req)
+
+	resp, err := a.httpClient().Do(req)
 	if err != nil {
-		return nil, err
+		reqErr = err
+		return nil, reqErr
 	}
 	defer resp.Body.Close()
+
+	// 严格检查 HTTP 状态码，避免 4xx/5xx 时静默返回空消息
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+		msg := strings.TrimSpace(string(errBody))
+		if msg == "" {
+			msg = resp.Status
+		}
+		reqErr = fmt.Errorf("LLM API 错误 (HTTP %d): %s", resp.StatusCode, msg)
+		return nil, reqErr
+	}
 
 	reader := bufio.NewReader(resp.Body)
 	var sb strings.Builder
 	toolMap := make(map[int]*ToolCall)
+
 	for {
 		line, err := reader.ReadString('\n')
-		if err != nil {
-			break
-		}
-		line = strings.TrimSpace(line)
-		if !strings.HasPrefix(line, "data:") {
-			continue
-		}
-		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-		if data == "[DONE]" {
-			break
-		}
-		var chunk StreamChunk
-		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
-			continue
-		}
-		if len(chunk.Choices) > 0 {
-			var delta = chunk.Choices[0].Delta
-			word := delta.Content
-			if word != "" {
-				sb.WriteString(word)
-				if onChunk != nil {
-					onChunk(word)
-				}
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "data:") {
+			data := strings.TrimSpace(strings.TrimPrefix(trimmed, "data:"))
+			if data == "[DONE]" {
+				break
 			}
-			if len(delta.ToolCalls) > 0 {
-				for _, call := range delta.ToolCalls {
-					if toolMap[call.Index] == nil {
-						toolMap[call.Index] = &ToolCall{
-							ID:   call.ID,
-							Type: call.Type,
-							Function: Function{
-								Name:      call.Function.Name,
-								Arguments: "",
-							},
+			var chunk StreamChunk
+			if jsonErr := json.Unmarshal([]byte(data), &chunk); jsonErr == nil {
+				if chunk.Usage != nil {
+					usage = *chunk.Usage
+				}
+				if len(chunk.Choices) > 0 {
+					delta := chunk.Choices[0].Delta
+					if delta.Content != "" {
+						sb.WriteString(delta.Content)
+						if onChunk != nil {
+							onChunk(delta.Content)
 						}
 					}
-					toolMap[call.Index].Function.Arguments += call.Function.Arguments
+					for _, call := range delta.ToolCalls {
+						tc := toolMap[call.Index]
+						if tc == nil {
+							tc = &ToolCall{
+								ID:   call.ID,
+								Type: call.Type,
+							}
+							if tc.Type == "" {
+								tc.Type = "function"
+							}
+							toolMap[call.Index] = tc
+						}
+						if call.ID != "" {
+							tc.ID = call.ID
+						}
+						if call.Function.Name != "" {
+							tc.Function.Name += call.Function.Name
+						}
+						tc.Function.Arguments += call.Function.Arguments
+					}
 				}
 			}
 		}
-	}
-	var finalTools []ToolCall
-	for i := 0; i < len(toolMap); i++ {
-		if t, ok := toolMap[i]; ok {
-			finalTools = append(finalTools, *t)
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			reqErr = fmt.Errorf("读取流式响应失败: %w", err)
+			return nil, reqErr
 		}
 	}
+
+	indices := make([]int, 0, len(toolMap))
+	for idx := range toolMap {
+		indices = append(indices, idx)
+	}
+	sort.Ints(indices)
+
+	finalTools := make([]ToolCall, 0, len(indices))
+	for _, idx := range indices {
+		finalTools = append(finalTools, *toolMap[idx])
+	}
+
 	return &Message{
 		Message:   sb.String(),
 		Role:      "assistant",

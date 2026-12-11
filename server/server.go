@@ -1,0 +1,444 @@
+package server
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"mime"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	agent2 "agent/agent"
+	"agent/ui"
+)
+
+type confirmDecision struct {
+	Approved bool   `json:"approved"`
+	Reason   string `json:"reason"`
+}
+
+// Server 为 Web 与 Desktop 提供统一的 HTTP REST + 结构化 SSE 接口及共享静态资源。
+type Server struct {
+	agent     *agent2.Agent
+	mode      string
+	workDir   string
+	confirmMu sync.Mutex
+	confirms  map[string]chan confirmDecision
+	confirmID atomic.Uint64
+}
+
+// New 创建统一服务实例，mode 通常为 "web" 或 "desktop"。
+func New(ag *agent2.Agent, mode string) *Server {
+	wd, _ := os.Getwd()
+	return &Server{
+		agent:    ag,
+		mode:     mode,
+		workDir:  wd,
+		confirms: make(map[string]chan confirmDecision),
+	}
+}
+
+// Handler 返回注册了所有静态资源与 API 路由的 http.Handler。
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /", s.serveAsset("assets/index.html", "text/html; charset=utf-8"))
+	mux.HandleFunc("GET /style.css", s.serveAsset("assets/style.css", "text/css; charset=utf-8"))
+	mux.HandleFunc("GET /app.js", s.serveAsset("assets/app.js", "application/javascript; charset=utf-8"))
+
+	mux.HandleFunc("POST /api/chat/stream", s.handleChatStream)
+	mux.HandleFunc("POST /api/confirm", s.handleConfirm)
+	mux.HandleFunc("POST /api/upload", s.handleUpload)
+	mux.HandleFunc("GET /api/meta", s.handleMeta)
+	mux.HandleFunc("GET /api/metrics", s.handleMetrics)
+	mux.HandleFunc("GET /api/tools", s.handleTools)
+	mux.HandleFunc("GET /api/sessions", s.handleListSessions)
+	mux.HandleFunc("GET /api/sessions/{id}/messages", s.handleSessionMessages)
+	mux.HandleFunc("POST /api/sessions", s.handleNewSession)
+	mux.HandleFunc("POST /api/sessions/switch", s.handleSwitchSession)
+	mux.HandleFunc("DELETE /api/sessions", s.handleDeleteSession)
+	mux.HandleFunc("GET /api/rag/status", s.handleRAGStatus)
+	mux.HandleFunc("POST /api/rag/dir", s.handleRAGSetDir)
+	mux.HandleFunc("GET /api/prompt", s.handlePromptGet)
+	mux.HandleFunc("POST /api/prompt", s.handlePromptSet)
+
+	return mux
+}
+
+func (s *Server) serveAsset(assetPath, contentType string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		data, err := ui.Assets.ReadFile(assetPath)
+		if err != nil {
+			http.Error(w, "asset not found", http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", contentType)
+		_, _ = w.Write(data)
+	}
+}
+
+func (s *Server) handleMeta(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"mode":    s.mode,
+		"model":   s.agent.Model,
+		"workdir": s.workDir,
+		"rag":     s.agent.RAGStatus(),
+		"metrics": s.agent.GetMetrics(),
+	})
+}
+
+func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.agent.GetMetrics())
+}
+
+func (s *Server) handleTools(w http.ResponseWriter, r *http.Request) {
+	defs := s.agent.GetToolDefinitions()
+	type toolInfo struct {
+		Name        string `json:"name"`
+		Description string `json:"description"`
+	}
+	tools := make([]toolInfo, 0, len(defs))
+	for _, d := range defs {
+		tools = append(tools, toolInfo{
+			Name:        d.Function.Name,
+			Description: d.Function.Description,
+		})
+	}
+	sort.Slice(tools, func(i, j int) bool { return tools[i].Name < tools[j].Name })
+	writeJSON(w, http.StatusOK, map[string]interface{}{"tools": tools})
+}
+
+func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
+	if !s.agent.EnableMemory || s.agent.MemoryStore == nil {
+		writeJSON(w, http.StatusOK, map[string]interface{}{"sessions": []interface{}{}, "current": s.agent.CurrentSessionID()})
+		return
+	}
+	sessions := s.agent.ListSessions()
+	sort.Slice(sessions, func(i, j int) bool {
+		return sessions[i].UpdatedAt.After(sessions[j].UpdatedAt)
+	})
+	type sessionInfo struct {
+		ID        string `json:"id"`
+		Title     string `json:"title"`
+		CreatedAt string `json:"created_at"`
+		UpdatedAt string `json:"updated_at"`
+		Count     int    `json:"count"`
+	}
+	list := make([]sessionInfo, 0, len(sessions))
+	for _, se := range sessions {
+		list = append(list, sessionInfo{
+			ID:        se.ID,
+			Title:     se.Title,
+			CreatedAt: se.CreatedAt.Format("2006-01-02 15:04:05"),
+			UpdatedAt: se.UpdatedAt.Format("01-02 15:04"),
+			Count:     len(se.Messages),
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"sessions": list, "current": s.agent.CurrentSessionID()})
+}
+
+func (s *Server) handleSessionMessages(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	msgs, err := s.agent.GetSessionMessages(id)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]interface{}{"error": err.Error()})
+		return
+	}
+	type viewMsg struct {
+		Role        string              `json:"role"`
+		Content     string              `json:"content"`
+		Attachments []agent2.Attachment `json:"attachments,omitempty"`
+	}
+	out := make([]viewMsg, 0, len(msgs))
+	for _, m := range msgs {
+		if m.Role == "user" || (m.Role == "assistant" && strings.TrimSpace(m.Message) != "") {
+			out = append(out, viewMsg{
+				Role:        m.Role,
+				Content:     m.Message,
+				Attachments: m.Attachments,
+			})
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"messages": out})
+}
+
+func (s *Server) handleNewSession(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Title string `json:"title"`
+	}
+	if err := readJSONBody(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{"error": err.Error()})
+		return
+	}
+	title := strings.TrimSpace(req.Title)
+	if title == "" {
+		title = "新会话"
+	}
+	if err := s.agent.NewSession(title); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]interface{}{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"id": s.agent.CurrentSessionID(), "title": title})
+}
+
+func (s *Server) handleSwitchSession(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ID string `json:"id"`
+	}
+	if err := readJSONBody(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{"error": err.Error()})
+		return
+	}
+	if err := s.agent.SwitchSession(req.ID); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"id": s.agent.CurrentSessionID()})
+}
+
+func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ID string `json:"id"`
+	}
+	if err := readJSONBody(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{"error": err.Error()})
+		return
+	}
+	if err := s.agent.DeleteSession(req.ID); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]interface{}{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"deleted": req.ID})
+}
+
+func (s *Server) handleRAGStatus(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.agent.RAGStatus())
+}
+
+func (s *Server) handleRAGSetDir(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Dir string `json:"dir"`
+	}
+	if err := readJSONBody(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{"error": err.Error()})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
+	defer cancel()
+	if err := s.agent.EnableRAGSupport(ctx, req.Dir); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]interface{}{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, s.agent.RAGStatus())
+}
+
+func (s *Server) handlePromptGet(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]interface{}{"prompt": s.agent.SystemPrompt})
+}
+
+func (s *Server) handlePromptSet(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Prompt string `json:"prompt"`
+	}
+	if err := readJSONBody(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{"error": err.Error()})
+		return
+	}
+	if err := s.agent.SetSystemPrompt(req.Prompt); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]interface{}{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"prompt": s.agent.SystemPrompt})
+}
+
+func (s *Server) handleConfirm(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ConfirmID string `json:"confirm_id"`
+		Approved  bool   `json:"approved"`
+		Reason    string `json:"reason"`
+	}
+	if err := readJSONBody(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{"error": err.Error()})
+		return
+	}
+	s.confirmMu.Lock()
+	ch, ok := s.confirms[req.ConfirmID]
+	if ok {
+		delete(s.confirms, req.ConfirmID)
+	}
+	s.confirmMu.Unlock()
+	if !ok {
+		writeJSON(w, http.StatusNotFound, map[string]interface{}{"error": "审批请求已过期或不存在"})
+		return
+	}
+	ch <- confirmDecision{Approved: req.Approved, Reason: req.Reason}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true})
+}
+
+func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Message     string              `json:"message"`
+		Attachments []agent2.Attachment `json:"attachments,omitempty"`
+	}
+	if err := readJSONBody(r, &req); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	req.Message = strings.TrimSpace(req.Message)
+	if req.Message == "" {
+		http.Error(w, "消息不能为空", http.StatusBadRequest)
+		return
+	}
+	if s.agent.ApiKey == "" || s.agent.BaseUrl == "" || s.agent.Model == "" {
+		http.Error(w, "未配置 BASE_URL / API_KEY / MODEL 环境变量", http.StatusBadRequest)
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+		return
+	}
+
+	var sseMu sync.Mutex
+	sendEvent := func(eventName string, payload interface{}) {
+		b, err := json.Marshal(payload)
+		if err != nil {
+			return
+		}
+		sseMu.Lock()
+		defer sseMu.Unlock()
+		_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", eventName, b)
+		flusher.Flush()
+	}
+
+	prevEvent := s.agent.OnToolEvent
+	prevConfirm := s.agent.OnToolConfirm
+	defer func() {
+		s.agent.OnToolEvent = prevEvent
+		s.agent.OnToolConfirm = prevConfirm
+	}()
+
+	s.agent.OnToolEvent = func(call agent2.ToolCall, phase string, detail string) {
+		sendEvent("tool", map[string]interface{}{
+			"id":        call.ID,
+			"name":      call.Function.Name,
+			"arguments": call.Function.Arguments,
+			"phase":     phase,
+			"detail":    detail,
+		})
+	}
+
+	s.agent.OnToolConfirm = func(call agent2.ToolCall) (bool, string) {
+		cid := fmt.Sprintf("cfm_%d", s.confirmID.Add(1))
+		ch := make(chan confirmDecision, 1)
+		s.confirmMu.Lock()
+		s.confirms[cid] = ch
+		s.confirmMu.Unlock()
+
+		sendEvent("confirm", map[string]interface{}{
+			"confirm_id":   cid,
+			"tool_call_id": call.ID,
+			"name":         call.Function.Name,
+			"arguments":    call.Function.Arguments,
+		})
+
+		select {
+		case dec := <-ch:
+			return dec.Approved, dec.Reason
+		case <-r.Context().Done():
+			s.confirmMu.Lock()
+			delete(s.confirms, cid)
+			s.confirmMu.Unlock()
+			return false, "客户端已取消连接"
+		case <-time.After(2 * time.Minute):
+			s.confirmMu.Lock()
+			delete(s.confirms, cid)
+			s.confirmMu.Unlock()
+			return false, "审批超时"
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 180*time.Second)
+	defer cancel()
+
+	_, err := s.agent.RunStreamWithAttachments(ctx, req.Message, req.Attachments, func(chunk string) {
+		sendEvent("chunk", map[string]string{"text": chunk})
+	})
+	if err != nil {
+		sendEvent("error", map[string]string{"error": err.Error()})
+	}
+	sendEvent("metrics", s.agent.GetMetrics())
+	sendEvent("done", map[string]bool{"ok": err == nil})
+}
+
+func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
+	const maxSize = 20 << 20
+	r.Body = http.MaxBytesReader(w, r.Body, maxSize)
+	if err := r.ParseMultipartForm(maxSize); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{"error": "上传文件过大或解析失败: " + err.Error()})
+		return
+	}
+	files := r.MultipartForm.File["files"]
+	if len(files) == 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{"error": "没有文件"})
+		return
+	}
+	type uploadResponse struct {
+		URL  string `json:"url"`
+		Name string `json:"name"`
+		Mime string `json:"mime"`
+	}
+	var results []uploadResponse
+	for _, fh := range files {
+		f, err := fh.Open()
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]interface{}{"error": err.Error()})
+			return
+		}
+		data, err := io.ReadAll(f)
+		_ = f.Close()
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]interface{}{"error": err.Error()})
+			return
+		}
+		mimeType := mime.TypeByExtension(filepath.Ext(fh.Filename))
+		if mimeType == "" {
+			mimeType = http.DetectContentType(data)
+		}
+		b64 := base64.StdEncoding.EncodeToString(data)
+		results = append(results, uploadResponse{
+			URL:  "data:" + mimeType + ";base64," + b64,
+			Name: fh.Filename,
+			Mime: mimeType,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"files": results})
+}
+
+func readJSONBody(r *http.Request, dst interface{}) error {
+	body, err := io.ReadAll(io.LimitReader(r.Body, 4<<20))
+	if err != nil {
+		return fmt.Errorf("读取请求失败: %w", err)
+	}
+	if err := json.Unmarshal(body, dst); err != nil {
+		return fmt.Errorf("解析请求失败: %w", err)
+	}
+	return nil
+}
+
+func writeJSON(w http.ResponseWriter, status int, v interface{}) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}

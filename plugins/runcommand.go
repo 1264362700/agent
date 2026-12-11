@@ -16,6 +16,7 @@ import (
 type RunCommand struct {
 	WorkDir     string
 	AllowedCmds []string
+	AllowShell  bool
 	MaxOutput   int
 	TimeoutSec  int
 }
@@ -26,31 +27,31 @@ type RunCommandArgs struct {
 }
 
 func NewRunCommand(workDir string) *RunCommand {
-	// 白名单：只允许的安全命令
+	// 白名单：只允许受控开发工具，默认不包含通用 shell 或任意脚本解释器（防绕过）
 	allowed := []string{
 		"git", "go", "npm", "pnpm", "yarn",
 		"ls", "dir", "cat", "type", "head", "tail", "grep", "find",
 		"pwd", "echo", "date", "whoami",
-		"docker", "kubectl", "make", "cmake",
-		"python", "python3", "pip", "pip3",
-		"node", "npx", "tsc",
-		"rustc", "cargo",
-		"gcc", "g++", "clang",
-		"javac", "java", "mvn", "gradle",
-		"dotnet",
-		"terraform", "ansible",
+		"make", "tsc", "cargo", "rustc",
 	}
 	if runtime.GOOS == "windows" {
-		allowed = append(allowed, "cmd", "powershell", "where")
+		allowed = append(allowed, "where")
 	} else {
-		allowed = append(allowed, "sh", "bash", "zsh", "which")
+		allowed = append(allowed, "which")
 	}
 	return &RunCommand{
 		WorkDir:     workDir,
 		AllowedCmds: allowed,
+		AllowShell:  false,
 		MaxOutput:   10000, // 10KB
 		TimeoutSec:  30,
 	}
+}
+
+var shellCommands = map[string]bool{
+	"cmd": true, "powershell": true, "pwsh": true,
+	"sh": true, "bash": true, "zsh": true,
+	"python": true, "python3": true, "node": true,
 }
 
 func (r *RunCommand) isAllowed(cmd string) bool {
@@ -58,15 +59,21 @@ func (r *RunCommand) isAllowed(cmd string) bool {
 	base := filepath.Base(cmd)
 	// 去除 .exe 后缀
 	base = strings.TrimSuffix(base, ".exe")
+	if !r.AllowShell && shellCommands[strings.ToLower(base)] {
+		return false
+	}
 	for _, a := range r.AllowedCmds {
 		if strings.EqualFold(a, base) {
 			return true
 		}
 	}
+	if r.AllowShell && shellCommands[strings.ToLower(base)] {
+		return true
+	}
 	return false
 }
 
-func (r *RunCommand) Execute(argument string) (string, error) {
+func (r *RunCommand) Execute(ctx context.Context, argument string) (string, error) {
 	var args RunCommandArgs
 	if err := json.Unmarshal([]byte(argument), &args); err != nil {
 		return "", fmt.Errorf("参数解析失败: %w", err)
@@ -95,10 +102,10 @@ func (r *RunCommand) Execute(argument string) (string, error) {
 		cmdArgs = strings.Fields(args.Args)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(r.TimeoutSec)*time.Second)
+	runCtx, cancel := context.WithTimeout(ctx, time.Duration(r.TimeoutSec)*time.Second)
 	defer cancel()
 
-	cmd := exec.CommandContext(ctx, args.Command, cmdArgs...)
+	cmd := exec.CommandContext(runCtx, args.Command, cmdArgs...)
 	cmd.Dir = workDir
 
 	output, err := cmd.CombinedOutput()

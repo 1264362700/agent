@@ -2,6 +2,7 @@ package plugins
 
 import (
 	"agent/tool"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -18,7 +19,7 @@ type HttpGetArgs struct {
 	URL string `json:"url"`
 }
 
-func (h *HttpClient) Execute(argument string) (string, error) {
+func (h *HttpClient) Execute(ctx context.Context, argument string) (string, error) {
 	var args HttpGetArgs
 	if err := json.Unmarshal([]byte(argument), &args); err != nil {
 		return "", fmt.Errorf("参数解析失败: %w", err)
@@ -38,7 +39,7 @@ func (h *HttpClient) Execute(argument string) (string, error) {
 	}
 
 	client := &http.Client{Timeout: 15 * time.Second}
-	req, err := http.NewRequest("GET", args.URL, nil)
+	req, err := http.NewRequestWithContext(ctx, "GET", args.URL, nil)
 	if err != nil {
 		return "", fmt.Errorf("创建请求失败: %w", err)
 	}

@@ -2,6 +2,7 @@ package plugins
 
 import (
 	"agent/tool"
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -19,7 +20,7 @@ type FileInfoArgs struct {
 	Path string `json:"path"`
 }
 
-func (f *FileInfo) Execute(argument string) (string, error) {
+func (f *FileInfo) Execute(ctx context.Context, argument string) (string, error) {
 	var args FileInfoArgs
 	if err := json.Unmarshal([]byte(argument), &args); err != nil {
 		return "", fmt.Errorf("参数解析失败: %w", err)

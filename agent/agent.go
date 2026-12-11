@@ -9,35 +9,37 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-
 	"time"
 
 	"github.com/charmbracelet/log"
 )
 
 type Agent struct {
-	SystemPrompt   string    `json:"systemPrompt"`
-	Model          string    `json:"model"`
-	BaseUrl        string    `json:"baseUrl"`
-	ApiKey         string    `json:"apiKey"`
-	Messages       []Message `json:"messages"`
-	Client         *http.Client
-	registry       *tool.Registry
-	MaxStep        int64        `json:"max_step"`
-	MaxHistory     int          `json:"max_history"`
-	MemoryStore    *MemoryStore `json:"-"`
-	CurrentSession *Session     `json:"-"`
-	EnableMemory   bool         `json:"enable_memory"`
-	RAGStore       *RAGStore    `json:"-"`
-	EnableRAG      bool         `json:"enable_rag"`
-	RAGDir         string       `json:"rag_dir"`
+	SystemPrompt     string    `json:"systemPrompt"`
+	Model            string    `json:"model"`
+	BaseUrl          string    `json:"baseUrl"`
+	ApiKey           string    `json:"apiKey"`
+	Messages         []Message `json:"messages"`
+	Client           *http.Client
+	registry         *tool.Registry
+	MaxStep          int64        `json:"max_step"`
+	MaxHistory       int          `json:"max_history"`
+	MaxContextTokens int          `json:"max_context_tokens"`
+	MemoryStore      *MemoryStore `json:"-"`
+	CurrentSession   *Session     `json:"-"`
+	EnableMemory     bool         `json:"enable_memory"`
+	RAGStore         *RAGStore    `json:"-"`
+	EnableRAG        bool         `json:"enable_rag"`
+	AutoInjectRAG    bool         `json:"auto_inject_rag"`
+	RAGDir           string       `json:"rag_dir"`
+	Metrics          *Metrics     `json:"-"`
 
 	// OnToolConfirm 如果不为空，在执行高风险工具前会被调用（阻塞直到人工决定）。
 	// 返回 approved=false 表示本次不执行，工具结果会写“被拒绝”，模型据此调整。
 	OnToolConfirm func(call ToolCall) (approved bool, reason string)
 
 	// OnToolEvent 如果不为空，工具开始/结束时会回调，供 UI 展示执行过程。
-	// phase: "start" | "done" | "error"
+	// phase: "start" | "confirm" | "denied" | "done" | "error"
 	OnToolEvent func(call ToolCall, phase string, result string)
 
 	// 高风险工具集合（需要人工确认）；nil 表示用默认集合。
@@ -77,7 +79,6 @@ func (a *Agent) trimMessage() {
 					outIdx = startIdxR
 					break
 				}
-
 				startIdxR++
 			}
 		}
@@ -100,7 +101,6 @@ func (a *Agent) EnableMemorySupport(dir string) error {
 	a.EnableMemory = true
 	// 创建默认会话
 	a.CurrentSession = store.Create("默认会话")
-	// 加载会话消息到 Agent
 	if len(a.CurrentSession.Messages) > 0 {
 		a.Messages = append(a.Messages, a.CurrentSession.Messages...)
 	}
@@ -156,6 +156,20 @@ func (a *Agent) SwitchSession(id string) error {
 	return nil
 }
 
+// GetSessionMessages 返回指定会话的持久化消息副本（供前端回显历史对话）。
+func (a *Agent) GetSessionMessages(id string) ([]Message, error) {
+	if !a.EnableMemory || a.MemoryStore == nil {
+		return nil, fmt.Errorf("记忆功能未启用")
+	}
+	s, ok := a.MemoryStore.Get(id)
+	if !ok {
+		return nil, fmt.Errorf("会话不存在: %s", id)
+	}
+	out := make([]Message, len(s.Messages))
+	copy(out, s.Messages)
+	return out, nil
+}
+
 // DeleteSession 删除会话
 func (a *Agent) DeleteSession(id string) error {
 	if !a.EnableMemory || a.MemoryStore == nil {
@@ -172,15 +186,29 @@ func (a *Agent) CurrentSessionID() string {
 	return ""
 }
 
-// saveMessages 保存当前消息到会话
+// saveMessages 保存当前消息到会话（剥离大体积 Base64 图片数据避免 JSON 膨胀）。
 func (a *Agent) saveMessages() error {
 	if !a.EnableMemory || a.MemoryStore == nil || a.CurrentSession == nil {
 		return nil
 	}
-	return a.MemoryStore.ReplaceMessages(a.CurrentSession.ID, a.Messages)
+	sanitized := make([]Message, len(a.Messages))
+	for i, m := range a.Messages {
+		sanitized[i] = m
+		if len(m.Attachments) > 0 {
+			atts := make([]Attachment, len(m.Attachments))
+			for j, att := range m.Attachments {
+				atts[j] = att
+				if len(att.Base64) > 1024 {
+					atts[j].Base64 = "" // 仅保留文件名与 MIME 元信息，避免会话文件暴涨
+				}
+			}
+			sanitized[i].Attachments = atts
+		}
+	}
+	return a.MemoryStore.ReplaceMessages(a.CurrentSession.ID, sanitized)
 }
 
-// EnableRAGSupport 启用 RAG 知识库：加载目录下 .txt/.md 并建索引。
+// EnableRAGSupport 启用 RAG 知识库：加载目录下 .txt/.md 并建索引，同时注册 search_knowledge 工具按需检索。
 // dir 为空时默认 ./knowledge。embedding 不可用时自动退化为 TF-IDF。
 func (a *Agent) EnableRAGSupport(ctx context.Context, dir string) error {
 	if dir == "" {
@@ -202,6 +230,14 @@ func (a *Agent) EnableRAGSupport(ctx context.Context, dir string) error {
 	a.RAGStore = store
 	a.EnableRAG = n > 0
 	a.RAGDir = dir
+
+	// 注册 search_knowledge 工具（如果尚未注册）
+	if a.registry != nil {
+		if _, err := a.registry.GetTool("search_knowledge"); err != nil {
+			_ = a.Register(&SearchKnowledgeTool{agent: a})
+		}
+	}
+
 	log.Info("RAG 知识库已启用", "dir", dir, "chunks", n)
 	return nil
 }
@@ -217,6 +253,11 @@ func (a *Agent) RAGStatus() map[string]interface{} {
 		status["chunks"] = len(a.RAGStore.Chunks)
 	}
 	return status
+}
+
+// GetMetrics 返回当前运行时指标快照。
+func (a *Agent) GetMetrics() MetricsSnapshot {
+	return a.Metrics.Snapshot()
 }
 
 // SetSystemPrompt 更新系统提示词，并把 Messages[0] 同步为新的 system 消息（与 Run 互斥）。
@@ -235,34 +276,28 @@ func (a *Agent) SetSystemPrompt(prompt string) error {
 // Run 是统一入口，main.go 直接调用。
 // 同一 Agent 上的 Run/RunStream/SwitchSession 串行执行，避免并发请求互相踩 Messages。
 func (a *Agent) Run(ctx context.Context, input string) (string, error) {
-	a.runMu.Lock()
-	defer a.runMu.Unlock()
-	// 优先用摘要修剪，失败则退化为简单修剪
-	if err := a.TrimWithSummary(ctx); err != nil {
-		log.Warn("摘要修剪失败，回退普通修剪", "err", err)
-		a.trimMessage()
-	}
-	// RAG：先检索再注入上下文
-	if a.EnableRAG {
-		a.RetrieveAndInject(ctx, input)
-	}
-	return a.runLoop(ctx, input)
+	return a.RunWithAttachments(ctx, input, nil)
 }
 
-// RunStream 同 Run，但会把模型逐条回调给 onChunk，供前端打字机显示。
-func (a *Agent) RunStream(ctx context.Context, input string, onChunk func(string)) (string, error) {
+// RunWithAttachments 带附件的非流式运行入口。
+func (a *Agent) RunWithAttachments(ctx context.Context, input string, attachments []Attachment) (string, error) {
 	a.runMu.Lock()
 	defer a.runMu.Unlock()
-	// 优先用摘要修剪，失败则退化为简单修剪
-	if err := a.TrimWithSummary(ctx); err != nil {
-		log.Warn("摘要修剪失败，回退普通修剪", "err", err)
-		a.trimMessage()
-	}
-	// RAG：先检索再注入上下文
-	if a.EnableRAG {
-		a.RetrieveAndInject(ctx, input)
-	}
-	return a.runLoopStream(ctx, input, onChunk)
+	a.prepareRunContext(ctx, input)
+	return a.runLoopCore(ctx, input, attachments, nil)
+}
+
+// RunStream 同 Run，但会把模型增量文本回调给 onChunk，供前端打字机显示。
+func (a *Agent) RunStream(ctx context.Context, input string, onChunk func(string)) (string, error) {
+	return a.RunStreamWithAttachments(ctx, input, nil, onChunk)
+}
+
+// RunStreamWithAttachments 带附件的流式运行入口（线程安全）。
+func (a *Agent) RunStreamWithAttachments(ctx context.Context, input string, attachments []Attachment, onChunk func(string)) (string, error) {
+	a.runMu.Lock()
+	defer a.runMu.Unlock()
+	a.prepareRunContext(ctx, input)
+	return a.runLoopCore(ctx, input, attachments, onChunk)
 }
 
 // RunWithMemory 带记忆的运行（Run 的别名，保持兼容）
@@ -270,43 +305,23 @@ func (a *Agent) RunWithMemory(ctx context.Context, input string) (string, error)
 	return a.Run(ctx, input)
 }
 
-func (a *Agent) runLoop(ctx context.Context, input string) (string, error) {
-	// 1. 保存用户消息
-	a.Messages = append(a.Messages, Message{
-		Role:    "user",
-		Message: input,
-	})
-	// 持久化
-	a.saveMessages()
-
-	for i := 0; i < int(a.MaxStep); i++ {
-		reply, err := a.sendMessage(ctx)
-		if err != nil {
-			log.Error("大模型请求失败", "step", i+1, "err", err)
-			return "", err
-		}
-
-		a.Messages = append(a.Messages, *reply)
-		a.saveMessages()
-		if len(reply.ToolCalls) == 0 {
-			return reply.Message, nil
-		}
-		log.Warn("大模型决定调用工具", "step", i+1, "count", len(reply.ToolCalls))
-		toolResults := a.executeTools(ctx, reply.ToolCalls)
-		a.Messages = append(a.Messages, toolResults...)
-		a.saveMessages()
+func (a *Agent) prepareRunContext(ctx context.Context, input string) {
+	if err := a.TrimWithSummary(ctx); err != nil {
+		log.Warn("摘要修剪失败，回退普通修剪", "err", err)
+		a.trimMessage()
 	}
-
-	return "", fmt.Errorf("超出循环次数上限: %d次", a.MaxStep)
+	if a.EnableRAG && a.AutoInjectRAG {
+		a.RetrieveAndInject(ctx, input)
+	}
 }
 
-func (a *Agent) runLoopStream(ctx context.Context, input string, onChunk func(string)) (string, error) {
-	// 1. 保存用户消息
+func (a *Agent) runLoopCore(ctx context.Context, input string, attachments []Attachment, onChunk func(string)) (string, error) {
 	a.Messages = append(a.Messages, Message{
-		Role:    "user",
-		Message: input,
+		Role:        "user",
+		Message:     input,
+		Attachments: attachments,
 	})
-	a.saveMessages()
+	_ = a.saveMessages()
 
 	var full strings.Builder
 	for i := 0; i < int(a.MaxStep); i++ {
@@ -322,14 +337,17 @@ func (a *Agent) runLoopStream(ctx context.Context, input string, onChunk func(st
 		}
 
 		a.Messages = append(a.Messages, *reply)
-		a.saveMessages()
+		_ = a.saveMessages()
 		if len(reply.ToolCalls) == 0 {
-			return full.String(), nil
+			if onChunk != nil {
+				return full.String(), nil
+			}
+			return reply.Message, nil
 		}
 		log.Warn("大模型决定调用工具", "step", i+1, "count", len(reply.ToolCalls))
 		toolResults := a.executeTools(ctx, reply.ToolCalls)
 		a.Messages = append(a.Messages, toolResults...)
-		a.saveMessages()
+		_ = a.saveMessages()
 	}
 
 	return "", fmt.Errorf("超出循环次数上限: %d次", a.MaxStep)
@@ -357,20 +375,21 @@ func (a *Agent) GetToolDefinitions() []ModelTool {
 // NewAgent 构造 Agent，配置从环境变量读取：MODEL/API_KEY/BASE_URL/MAX_STEP/SYSTEM_PROMPT
 func NewAgent() *Agent {
 	maxStep, err := strconv.ParseInt(os.Getenv("MAX_STEP"), 10, 64)
-	if err != nil {
-		maxStep = 5
-		log.Warn("未配置 MAX_STEP，采用默认值 5")
+	if err != nil || maxStep <= 0 {
+		maxStep = 10
 	}
 	systemPrompt := os.Getenv("SYSTEM_PROMPT")
 	if systemPrompt == "" {
-		systemPrompt = "你是一个专业 友好的AI 助手"
+		systemPrompt = BuildDefaultSystemPrompt("")
 	}
 	return &Agent{
-		SystemPrompt: systemPrompt,
-		Model:        os.Getenv("MODEL"),
-		ApiKey:       os.Getenv("API_KEY"),
-		BaseUrl:      strings.TrimRight(os.Getenv("BASE_URL"), "/"),
-		MaxStep:      maxStep,
+		SystemPrompt:     systemPrompt,
+		Model:            os.Getenv("MODEL"),
+		ApiKey:           os.Getenv("API_KEY"),
+		BaseUrl:          strings.TrimRight(os.Getenv("BASE_URL"), "/"),
+		MaxStep:          maxStep,
+		MaxHistory:       20,
+		MaxContextTokens: 24000,
 		Messages: []Message{
 			{
 				Role:    "system",
@@ -378,10 +397,10 @@ func NewAgent() *Agent {
 			},
 		},
 		Client: &http.Client{
-			Timeout: 60 * time.Second,
+			Timeout: 120 * time.Second,
 		},
 		registry:     tool.NewToolRegistry(),
-		MaxHistory:   20,
 		EnableMemory: false,
+		Metrics:      NewMetrics(),
 	}
 }

@@ -2,6 +2,7 @@ package plugins
 
 import (
 	"agent/tool"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -26,7 +27,7 @@ type searchResult struct {
 	Snippet string `json:"snippet"`
 }
 
-func (s *Search) Execute(argument string) (string, error) {
+func (s *Search) Execute(ctx context.Context, argument string) (string, error) {
 	var args SearchArgs
 	if err := json.Unmarshal([]byte(argument), &args); err != nil {
 		return "", fmt.Errorf("参数解析失败: %w", err)
@@ -39,10 +40,10 @@ func (s *Search) Execute(argument string) (string, error) {
 		limit = 5
 	}
 
-	results, err := s.bingSearch(args.Query, limit)
+	results, err := s.bingSearch(ctx, args.Query, limit)
 	if err != nil || len(results) == 0 {
 		// 必应失败则退化到百度
-		results, err = s.baiduSearch(args.Query, limit)
+		results, err = s.baiduSearch(ctx, args.Query, limit)
 		if err != nil || len(results) == 0 {
 			if err != nil {
 				return "", fmt.Errorf("搜索失败: %v", err)
@@ -81,20 +82,20 @@ func (s *Search) Definition() tool.ToolDefinition {
 }
 
 // bingSearch 抓必应搜索结果。
-func (s *Search) bingSearch(query string, limit int) ([]searchResult, error) {
+func (s *Search) bingSearch(ctx context.Context, query string, limit int) ([]searchResult, error) {
 	u := "https://cn.bing.com/search?q=" + url.QueryEscape(query) + "&count=" + fmt.Sprintf("%d", limit)
-	return s.fetchSearchResults(u, `b_algo`, limit)
+	return s.fetchSearchResults(ctx, u, `b_algo`, limit)
 }
 
 // baiduSearch 抓百度搜索结果。
-func (s *Search) baiduSearch(query string, limit int) ([]searchResult, error) {
+func (s *Search) baiduSearch(ctx context.Context, query string, limit int) ([]searchResult, error) {
 	u := "https://www.baidu.com/s?wd=" + url.QueryEscape(query) + "&rn=" + fmt.Sprintf("%d", limit)
-	return s.fetchSearchResults(u, `result`, limit)
+	return s.fetchSearchResults(ctx, u, `result`, limit)
 }
 
-func (s *Search) fetchSearchResults(searchURL, resultClass string, limit int) ([]searchResult, error) {
+func (s *Search) fetchSearchResults(ctx context.Context, searchURL, resultClass string, limit int) ([]searchResult, error) {
 	client := &http.Client{Timeout: 15 * time.Second}
-	req, err := http.NewRequest("GET", searchURL, nil)
+	req, err := http.NewRequestWithContext(ctx, "GET", searchURL, nil)
 	if err != nil {
 		return nil, err
 	}

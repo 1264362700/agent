@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -62,6 +63,6 @@ func (s *stubTool) Definition() tool.ToolDefinition {
 	return tool.ToolDefinition{Name: s.name, Description: "stub"}
 }
 
-func (s *stubTool) Execute(argument string) (string, error) {
+func (s *stubTool) Execute(ctx context.Context, argument string) (string, error) {
 	return "ok", nil
 }

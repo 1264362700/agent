@@ -178,7 +178,7 @@ func (w *MCPToolWrapper) Definition() tool.ToolDefinition {
 	}
 }
 
-func (w *MCPToolWrapper) Execute(argument string) (string, error) {
+func (w *MCPToolWrapper) Execute(ctx context.Context, argument string) (string, error) {
 	var args map[string]interface{}
 	if argument != "" {
 		if err := json.Unmarshal([]byte(argument), &args); err != nil {
@@ -188,7 +188,6 @@ func (w *MCPToolWrapper) Execute(argument string) (string, error) {
 	if args == nil {
 		args = map[string]interface{}{}
 	}
-	ctx := context.Background()
 	if to := os.Getenv("MCP_CLIENT_TIMEOUT"); to != "" {
 		if d, err := time.ParseDuration(to); err == nil {
 			var cancel context.CancelFunc

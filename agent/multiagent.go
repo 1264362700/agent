@@ -5,7 +5,8 @@
 //     主模型通过 Function Calling 决定派发给谁、派发什么子任务；
 //  3. 主 Agent 的 ReAct 循环天然支持多工具并发（sync.WaitGroup），
 //     因此多个 SubAgent 会被并行执行；
-//  4. 防递归：子 Agent 只继承普通插件，绝不继承 SubAgentTool。
+//  4. 防递归与权限隔离：子 Agent 绝不继承 SubAgentTool，且按角色分配最小工具集，
+//     并继承父 Agent 的人工确认、事件回调与指标收集器。
 package agent
 
 import (
@@ -21,16 +22,17 @@ import (
 
 const (
 	subAgentTaskTimeout = 180 * time.Second // 单个子任务超时
-	subAgentMaxStep     = 5                 // 子 Agent 最大推理步数
+	subAgentMaxStep     = 6                 // 子 Agent 最大推理步数
 )
 
 // SubAgentTool 把一个子 Agent 包装成工具。
-// Execute 时用父 Agent 的配置（模型/密钥/插件）起一个独立子 Agent 跑完整 ReAct 循环。
+// Execute 时用父 Agent 的配置（模型/密钥/安全钩子）起一个独立子 Agent 跑完整 ReAct 循环。
 type SubAgentTool struct {
-	Name         string // 工具名，如 "researcher"
-	RoleDesc     string // 工具描述，告诉主模型什么时候派发
-	SystemPrompt string // 子 Agent 的 system 人设
-	parent       *Agent // 父 Agent，用于继承配置与插件
+	Name         string   // 工具名，如 "researcher"
+	RoleDesc     string   // 工具描述，告诉主模型什么时候派发
+	SystemPrompt string   // 子 Agent 的 system 人设
+	AllowedTools []string // 允许使用的工具白名单；为空时继承全部普通工具
+	parent       *Agent   // 父 Agent，用于继承配置与插件
 }
 
 // 确保实现 tool.Tool 接口
@@ -53,7 +55,7 @@ func (s *SubAgentTool) Definition() tool.ToolDefinition {
 	}
 }
 
-func (s *SubAgentTool) Execute(argument string) (string, error) {
+func (s *SubAgentTool) Execute(ctx context.Context, argument string) (string, error) {
 	var args struct {
 		Task string `json:"task"`
 	}
@@ -64,42 +66,72 @@ func (s *SubAgentTool) Execute(argument string) (string, error) {
 		return "", fmt.Errorf("task 不能为空")
 	}
 
-	child, err := s.parent.newChildAgent()
+	child, err := s.parent.newChildAgentWithConfig(s.SystemPrompt, s.AllowedTools)
 	if err != nil {
 		return "", fmt.Errorf("创建子 Agent 失败: %w", err)
 	}
 
 	log.Info("多智能体派发", "agent", s.Name, "task", truncate(args.Task, 80))
 
-	ctx, cancel := context.WithTimeout(context.Background(), subAgentTaskTimeout)
+	subCtx, cancel := context.WithTimeout(ctx, subAgentTaskTimeout)
 	defer cancel()
 
-	answer, err := child.Run(ctx, args.Task)
+	answer, err := child.Run(subCtx, args.Task)
 	if err != nil {
 		log.Error("子 Agent 执行失败", "agent", s.Name, "err", err)
-		// 错误回传给主模型，触发自我修正（阶段三的错误自愈机制）
 		return "", fmt.Errorf("子智能体 %s 执行失败: %w", s.Name, err)
 	}
 	log.Info("子 Agent 完成", "agent", s.Name, "answer_len", len(answer))
 	return fmt.Sprintf("【%s 的回答】\n%s", s.Name, answer), nil
 }
 
-// newChildAgent 从父 Agent 派生一个子 Agent：
-// 继承模型配置与普通插件，不继承 SubAgentTool（防递归）、不继承记忆与 RAG（子会话即用即弃）。
+// newChildAgent 从父 Agent 派生一个默认子 Agent（保留向后兼容）。
 func (a *Agent) newChildAgent() (*Agent, error) {
-	child := &Agent{
-		Model:      a.Model,
-		BaseUrl:    a.BaseUrl,
-		ApiKey:     a.ApiKey,
-		MaxStep:    subAgentMaxStep,
-		MaxHistory: a.MaxHistory,
-		Messages:   []Message{}, // system 由调用方设置
-		Client:     a.Client,
-		registry:   tool.NewToolRegistry(),
+	return a.newChildAgentWithConfig("", nil)
+}
+
+// newChildAgentWithConfig 从父 Agent 派生一个带人设与最小权限工具集的子 Agent：
+// 继承模型配置、人工确认钩子、事件回调与指标收集器；
+// 不继承 SubAgentTool（防递归）、不继承记忆与 RAG（子会话即用即弃）。
+func (a *Agent) newChildAgentWithConfig(systemPrompt string, allowedTools []string) (*Agent, error) {
+	if systemPrompt == "" {
+		systemPrompt = "你是一个专业的任务执行助手，请根据要求完成子任务。"
 	}
-	// 只复制普通插件
-	for _, t := range a.registry.GetAllTools() {
+	var allowSet map[string]bool
+	if len(allowedTools) > 0 {
+		allowSet = make(map[string]bool, len(allowedTools))
+		for _, name := range allowedTools {
+			allowSet[name] = true
+		}
+	}
+
+	child := &Agent{
+		SystemPrompt: systemPrompt,
+		Model:        a.Model,
+		BaseUrl:      a.BaseUrl,
+		ApiKey:       a.ApiKey,
+		MaxStep:      subAgentMaxStep,
+		MaxHistory:   a.MaxHistory,
+		Messages: []Message{
+			{
+				Role:    "system",
+				Message: systemPrompt,
+			},
+		},
+		Client:        a.Client,
+		registry:      tool.NewToolRegistry(),
+		Metrics:       a.Metrics,
+		OnToolConfirm: a.OnToolConfirm,
+		OnToolEvent:   a.OnToolEvent,
+		riskyTools:    a.riskyTools,
+	}
+
+	// 只复制允许的普通插件（绝不复制 SubAgentTool 防递归）
+	for name, t := range a.registry.GetAllTools() {
 		if _, isSub := t.(*SubAgentTool); isSub {
+			continue
+		}
+		if allowSet != nil && !allowSet[name] {
 			continue
 		}
 		if err := child.registry.Register(t); err != nil {
@@ -109,25 +141,28 @@ func (a *Agent) newChildAgent() (*Agent, error) {
 	return child, nil
 }
 
-// 默认专家团：研究员 + 程序员 + 审稿人
+// 默认专家团：研究员 + 程序员 + 审稿人（按角色做最小权限工具隔离）
 var defaultTeamRoles = []SubAgentTool{
 	{
 		Name:     "researcher",
-		RoleDesc: "信息调研专家。需要查资料、对比方案、收集事实依据时派发给它。它可以调用天气查询、网页抓取、文件读取、目录浏览等工具。",
+		RoleDesc: "信息调研专家。需要查资料、对比方案、收集事实依据时派发给它。它可以调用搜索、网页抓取、天气查询、文件读取与知识库检索工具。",
 		SystemPrompt: "你是一名严谨的信息调研专家。你的任务是收集和整理信息，给出有依据的结论。" +
 			"积极使用可用的工具查询资料；区分事实与推测；最后输出结构化的调研结论。",
+		AllowedTools: []string{"search", "http_get", "weather", "Time", "list_dir", "read_file", "file_info", "search_knowledge"},
 	},
 	{
 		Name:     "coder",
-		RoleDesc: "编程执行专家。需要写代码、执行命令、跑测试、验证技术方案时派发给它。它可以执行白名单命令（git/go 等）、读写工作区文件。",
+		RoleDesc: "编程执行专家。需要写代码、修改文件、执行命令、跑测试、验证技术方案时派发给它。它可以读写工作区文件并执行受控开发命令。",
 		SystemPrompt: "你是一名务实的编程专家。给出可运行的代码和验证结果，而不是空谈。" +
-			"需要时用 run_command 执行命令验证、用 read_file/list_dir 查看文件。输出包含关键代码与验证结论。",
+			"需要时用 run_command 执行命令验证、用 read_file/list_dir/write_file/edit_file 操作文件。输出包含关键代码与验证结论。",
+		AllowedTools: []string{"list_dir", "read_file", "file_info", "write_file", "edit_file", "mkdir", "run_command", "Calculator", "Time", "search_knowledge"},
 	},
 	{
 		Name:     "reviewer",
-		RoleDesc: "质量审稿专家。需要对方案、代码、结论做审查挑错、评估风险时派发给它。它在收到材料后给出审查意见与改进建议。",
+		RoleDesc: "质量审稿专家。需要对方案、代码、结论做只读审查挑错、评估风险时派发给它。它在收到材料后给出审查意见与改进建议。",
 		SystemPrompt: "你是一名挑剔但建设性的审稿专家。逐条指出问题：正确性、边界情况、安全性、可维护性。" +
 			"每个问题给出严重程度（高/中/低）和具体修改建议；没有问题也要说明验证过哪些方面。",
+		AllowedTools: []string{"list_dir", "read_file", "file_info", "search_knowledge"},
 	},
 }
 
@@ -142,7 +177,7 @@ func (a *Agent) EnableMultiAgent() error {
 		role.parent = a
 		if err := a.Register(&role); err != nil {
 			// 重复启用时幂等处理
-			if strings.Contains(err.Error(), "已注册") || strings.Contains(err.Error(), "exists") {
+			if strings.Contains(err.Error(), "重复注册") || strings.Contains(err.Error(), "exists") {
 				continue
 			}
 			return fmt.Errorf("注册专家 %s 失败: %w", role.Name, err)

@@ -9,8 +9,12 @@ import (
 	"github.com/charmbracelet/log"
 )
 
-// toolTimeout 单个工具调用的最长执行时间；RunCommand 自带更短的超时保护。
-const toolTimeout = 5 * time.Minute
+const (
+	// toolTimeout 单个工具调用轮次的最长执行时间。
+	toolTimeout = 5 * time.Minute
+	// maxToolResultBytes 写入上下文的工具返回值最大字节数，避免单次输出撑爆窗口。
+	maxToolResultBytes = 16000
+)
 
 // defaultRiskyTools 默认需要人工确认的工具。
 var defaultRiskyTools = map[string]bool{
@@ -62,8 +66,8 @@ func (a *Agent) executeTools(ctx context.Context, calls []ToolCall) []Message {
 	return results
 }
 
-// executeOne 处理单个 tool_call：查表 → 风险判定 → 人工确认 → 超时执行 → 事件回调。
-func (a *Agent) executeOne(ctx context.Context, idx int, c ToolCall) Message {
+// executeOne 处理单个 tool_call：查表 → 风险判定 → 人工确认 → 带 ctx 执行 → 指标与事件回调。
+func (a *Agent) executeOne(ctx context.Context, _ int, c ToolCall) Message {
 	name := c.Function.Name
 	args := c.Function.Arguments
 
@@ -77,6 +81,7 @@ func (a *Agent) executeOne(ctx context.Context, idx int, c ToolCall) Message {
 	t, err := a.registry.GetTool(name)
 	if err != nil {
 		log.Error("获取插件失败", "plugin", name, "err", err)
+		a.Metrics.RecordTool(name, 0, err)
 		emit("error", err.Error())
 		return Message{
 			Role:       "tool",
@@ -91,6 +96,8 @@ func (a *Agent) executeOne(ctx context.Context, idx int, c ToolCall) Message {
 		approved, reason := a.OnToolConfirm(c)
 		if !approved {
 			log.Warn("工具调用被拒绝", "plugin", name, "reason", reason)
+			denyErr := fmt.Errorf("工具调用被人工拒绝: %s", reason)
+			a.Metrics.RecordTool(name, 0, denyErr)
 			emit("denied", reason)
 			return Message{
 				Role:       "tool",
@@ -100,54 +107,40 @@ func (a *Agent) executeOne(ctx context.Context, idx int, c ToolCall) Message {
 		}
 	}
 
-	// 3. 执行（带超时；工具本身不感知 ctx，超时后 goroutine 被丢弃）
+	// 3. 带 ctx 执行，确保超时或取消能真正向下传播
 	start := time.Now()
 	emit("start", "")
-	type outcome struct {
-		result string
-		err    error
-	}
-	done := make(chan outcome, 1)
-	go func() {
-		result, err := t.Execute(args)
-		done <- outcome{result, err}
-	}()
+	result, execErr := t.Execute(ctx, args)
+	elapsed := time.Since(start)
+	a.Metrics.RecordTool(name, elapsed, execErr)
 
-	var out outcome
-	select {
-	case <-ctx.Done():
-		emit("error", ctx.Err().Error())
+	if execErr != nil {
+		log.Error("插件执行失败", "plugin", name, "err", execErr)
+		emit("error", execErr.Error())
 		return Message{
 			Role:       "tool",
 			ToolCallID: c.ID,
-			Message:    fmt.Sprintf("插件执行被取消, plugin: %s, reason: %s", name, ctx.Err()),
-		}
-	case out = <-done:
-	}
-
-	if out.err != nil {
-		log.Error("插件计算失败", "plugin", name, "err", out.err)
-		emit("error", out.err.Error())
-		return Message{
-			Role:       "tool",
-			ToolCallID: c.ID,
-			Message:    fmt.Sprintf("插件计算失败, plugin: %s, reason: %s", name, out.err),
+			Message:    fmt.Sprintf("插件执行失败, plugin: %s, reason: %s", name, execErr),
 		}
 	}
 
-	log.Debug("插件执行成功", "plugin", name, "elapsed", time.Since(start))
-	emit("done", out.result)
+	log.Debug("插件执行成功", "plugin", name, "elapsed", elapsed)
+	emit("done", truncLong(result, 2000))
 	return Message{
 		Role:       "tool",
 		ToolCallID: c.ID,
-		Message:    out.result,
+		Message:    truncLong(result, maxToolResultBytes),
 	}
 }
 
-// truncLong 截断过长的工具结果，仅用于日志和事件。
-func truncLong(s string, n int) string {
-	if len(s) <= n {
+// truncLong 按 UTF-8 边界安全截断过长的文本。
+func truncLong(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
 		return s
 	}
-	return s[:n] + fmt.Sprintf("…(共 %d 字节)", len(s))
+	cut := maxBytes
+	for cut > 0 && s[cut]&0xC0 == 0x80 {
+		cut--
+	}
+	return s[:cut] + fmt.Sprintf("\n…(已截断，原输出共 %d 字节)", len(s))
 }

@@ -2,6 +2,7 @@ package plugins
 
 import (
 	"agent/tool"
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -58,7 +59,33 @@ func (fs *FileSandbox) baseDir() (string, error) {
 	return "", fmt.Errorf("没有可用的工作目录")
 }
 
-// validatePath 校验路径安全性，防止目录穿越；返回目标绝对路径
+// resolvePathWithAncestors 对路径（或尚不存在时的最近祖先目录）执行 EvalSymlinks，防止符号链接逃逸。
+func resolvePathWithAncestors(absPath string) string {
+	if resolved, err := filepath.EvalSymlinks(absPath); err == nil {
+		return resolved
+	}
+	// 如果目标文件/目录尚未创建，向上找到最近存在的祖先目录并解析符号链接
+	cur := absPath
+	var tail []string
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return absPath
+		}
+		tail = append(tail, filepath.Base(cur))
+		if resolved, err := filepath.EvalSymlinks(parent); err == nil {
+			parts := make([]string, 0, len(tail)+1)
+			parts = append(parts, resolved)
+			for i := len(tail) - 1; i >= 0; i-- {
+				parts = append(parts, tail[i])
+			}
+			return filepath.Join(parts...)
+		}
+		cur = parent
+	}
+}
+
+// validatePath 校验路径安全性，防止目录穿越与符号链接逃逸；返回目标绝对路径
 func (fs *FileSandbox) validatePath(p string) (string, error) {
 	roots, err := fs.roots()
 	if err != nil {
@@ -82,9 +109,12 @@ func (fs *FileSandbox) validatePath(p string) (string, error) {
 		}
 	}
 
-	// 安全检查：目标必须在任一允许根目录内
+	resolvedTarget := resolvePathWithAncestors(targetAbs)
+
+	// 安全检查：目标及其解析后的真实路径必须在任一允许根目录内
 	for _, root := range roots {
-		rel, err := filepath.Rel(root, targetAbs)
+		resolvedRoot := resolvePathWithAncestors(root)
+		rel, err := filepath.Rel(resolvedRoot, resolvedTarget)
 		if err == nil && !strings.HasPrefix(rel, "..") && !filepath.IsAbs(rel) {
 			return targetAbs, nil
 		}
@@ -105,7 +135,7 @@ type ListDirArgs struct {
 	Limit  int   `json:"limit,omitempty"`  // 本页最多返回条目数，默认/上限 listDirPageSize
 }
 
-func (l *ListDir) Execute(argument string) (string, error) {
+func (l *ListDir) Execute(ctx context.Context, argument string) (string, error) {
 	var args ListDirArgs
 	if err := json.Unmarshal([]byte(argument), &args); err != nil {
 		return "", fmt.Errorf("参数解析失败: %w", err)
@@ -204,7 +234,7 @@ type ReadFileArgs struct {
 	Limit  int    `json:"limit,omitempty"`
 }
 
-func (r *ReadFile) Execute(argument string) (string, error) {
+func (r *ReadFile) Execute(ctx context.Context, argument string) (string, error) {
 	var args ReadFileArgs
 	if err := json.Unmarshal([]byte(argument), &args); err != nil {
 		return "", fmt.Errorf("参数解析失败: %w", err)
@@ -302,7 +332,7 @@ type WriteFileArgs struct {
 	Append bool   `json:"append,omitempty"`
 }
 
-func (w *WriteFile) Execute(argument string) (string, error) {
+func (w *WriteFile) Execute(ctx context.Context, argument string) (string, error) {
 	var args WriteFileArgs
 	if err := json.Unmarshal([]byte(argument), &args); err != nil {
 		return "", fmt.Errorf("参数解析失败: %w", err)
@@ -380,7 +410,7 @@ type EditFileArgs struct {
 	ReplaceAll  bool   `json:"replace_all,omitempty"`
 }
 
-func (e *EditFile) Execute(argument string) (string, error) {
+func (e *EditFile) Execute(ctx context.Context, argument string) (string, error) {
 	var args EditFileArgs
 	if err := json.Unmarshal([]byte(argument), &args); err != nil {
 		return "", fmt.Errorf("参数解析失败: %w", err)
@@ -471,7 +501,7 @@ type DeleteFileArgs struct {
 	Path string `json:"path"`
 }
 
-func (d *DeleteFile) Execute(argument string) (string, error) {
+func (d *DeleteFile) Execute(ctx context.Context, argument string) (string, error) {
 	var args DeleteFileArgs
 	if err := json.Unmarshal([]byte(argument), &args); err != nil {
 		return "", fmt.Errorf("参数解析失败: %w", err)
@@ -527,7 +557,7 @@ type MkdirArgs struct {
 	Recursive bool   `json:"recursive,omitempty"`
 }
 
-func (m *Mkdir) Execute(argument string) (string, error) {
+func (m *Mkdir) Execute(ctx context.Context, argument string) (string, error) {
 	var args MkdirArgs
 	if err := json.Unmarshal([]byte(argument), &args); err != nil {
 		return "", fmt.Errorf("参数解析失败: %w", err)

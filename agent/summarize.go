@@ -8,11 +8,22 @@ import (
 	"io"
 	"net/http"
 	"strings"
-	"time"
 
 	"github.com/charmbracelet/log"
 )
 
+// estimateMessagesTokens 估算消息列表的近似 Token 数（不依赖外部 tokenizer）。
+func estimateMessagesTokens(msgs []Message) int {
+	total := 0
+	for _, m := range msgs {
+		// 粗略按 3 字节约 1 token（兼顾中英文混排）+ 每条消息开销
+		total += len(m.Message)/3 + 16
+		for _, tc := range m.ToolCalls {
+			total += (len(tc.Function.Name)+len(tc.Function.Arguments))/3 + 12
+		}
+	}
+	return total
+}
 // Summarizer 上下文摘要压缩器
 type Summarizer struct {
 	Agent *Agent
@@ -93,7 +104,7 @@ func (s *Summarizer) Summarize(ctx context.Context, messages []Message) (string,
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+s.Agent.ApiKey)
 
-	client := &http.Client{Timeout: 30 * time.Second}
+	client := s.Agent.httpClient()
 	resp, err := client.Do(req)
 	if err != nil {
 		return "", fmt.Errorf("请求失败: %w", err)
@@ -103,6 +114,9 @@ func (s *Summarizer) Summarize(ctx context.Context, messages []Message) (string,
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return "", fmt.Errorf("读取响应失败: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", fmt.Errorf("摘要 API 返回 HTTP %d: %s", resp.StatusCode, truncate(string(body), 200))
 	}
 
 	var catResp CatResponse
@@ -118,14 +132,22 @@ func (s *Summarizer) Summarize(ctx context.Context, messages []Message) (string,
 }
 
 // TrimWithSummary 修剪消息并生成摘要
-// 当消息数超过 MaxHistory 时，总结将被修剪的旧消息，
+// 当消息数超过 MaxHistory 或估算 Token 超过 MaxContextTokens 时，总结将被修剪的旧消息，
 // 将摘要作为 system 消息插入开头，然后保留最近的对话。
 func (a *Agent) TrimWithSummary(ctx context.Context) error {
-	if len(a.Messages) <= a.MaxHistory {
+	overHistory := len(a.Messages) > a.MaxHistory
+	overTokens := a.MaxContextTokens > 0 && estimateMessagesTokens(a.Messages) > a.MaxContextTokens
+	if !overHistory && !overTokens {
 		return nil
 	}
 
 	difference := len(a.Messages) - a.MaxHistory
+	if difference <= 1 {
+		difference = len(a.Messages) / 2
+	}
+	if difference < 2 {
+		return nil
+	}
 	// 找到安全的切分点（在 user 消息处切分，避免破坏 tool_calls 配对）
 	startIdxR := difference
 	startIdxL := startIdxR - 1
